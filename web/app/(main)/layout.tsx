@@ -1,5 +1,7 @@
 'use client';
 
+import {BEIJING_TIME_ZONE} from '@/lib/beijing-time';
+
 import {memo, useEffect} from 'react';
 import {useRouter} from 'next/navigation';
 import {ManagementBar} from '@/components/common/layout/ManagementBar';
@@ -42,6 +44,7 @@ export default function MainLayout({
                   是因为它必须在每一页都能按得出来（快捷键监听也挂在它自己身上）。
                 */}
                 <div className="flex flex-wrap items-center justify-end gap-2">
+                  <span className="mr-auto text-xs text-muted-foreground" title={BEIJING_TIME_ZONE}>北京时间 UTC+8</span>
                   <CommandPalette />
                   <LanguageToggle />
                   <RealmToggle />

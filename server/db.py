@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from . import config
+from .custom import credit_schema
 
 logger = logging.getLogger('workbuddy.db')
 
@@ -124,6 +125,7 @@ CREATE TABLE IF NOT EXISTS api_keys (
   daily_quota       INTEGER NOT NULL DEFAULT 0,
   daily_used_tokens INTEGER NOT NULL DEFAULT 0,
   daily_used_day    TEXT    NOT NULL DEFAULT '',
+  daily_quota_credit REAL NOT NULL DEFAULT 0,
   created_at    INTEGER NOT NULL,
   last_used_at  INTEGER,
   -- 密钥明文（供管理员在密钥页再次查看 / 复制）。
@@ -555,7 +557,7 @@ CREATE TABLE IF NOT EXISTS tap_turns (
 );
 CREATE INDEX IF NOT EXISTS idx_tap_turns_session ON tap_turns(session_id, seq);
 CREATE INDEX IF NOT EXISTS idx_tap_turns_ts ON tap_turns(ts);
-"""
+""" + credit_schema.SCHEMA
 
 
 def _restrict_db_permissions() -> None:
@@ -906,6 +908,7 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ('api_keys', 'daily_quota', 'INTEGER NOT NULL DEFAULT 0'),
     ('api_keys', 'daily_used_tokens', 'INTEGER NOT NULL DEFAULT 0'),
     ('api_keys', 'daily_used_day', "TEXT NOT NULL DEFAULT ''"),
+    credit_schema.LIMIT_COLUMN,
     # 密钥明文（供「密钥页再次查看 / 复制」，见 SCHEMA 里这一列的说明）。
     # 存量密钥为空串 = 取不回明文：那一版只存哈希，界面上要说清「去重建一把」，
     # 而不是显示一个空密钥让人以为复制坏了。
@@ -987,6 +990,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
             pass
     _rebuild_usage_daily_pk(conn)
     _ensure_keys_hash_unique(conn)
+    credit_schema.seed_once(conn)
 
 
 def _ensure_keys_hash_unique(conn: sqlite3.Connection) -> None:

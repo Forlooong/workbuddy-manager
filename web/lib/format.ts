@@ -6,6 +6,7 @@
  * 因此本文件里不要写死任何语言：日期、数字、时长、相对时间都跟随界面语言。
  */
 import {intlLocale, t} from '@/lib/i18n';
+import {BEIJING_TIME_ZONE, beijingDayKey} from '@/lib/beijing-time';
 
 /** 秒级时长格式化：已过期 / 分钟 / 小时 / 天 */
 export function fmtRemain(seconds: number): string {
@@ -33,6 +34,8 @@ export function fmtDateTime(ts: number | null | undefined): string {
   const ms = ts > 1e12 ? ts : ts * 1000;
   const d = new Date(ms);
   return d.toLocaleString(intlLocale(), {
+    timeZone: BEIJING_TIME_ZONE,
+    hourCycle: 'h23',
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
@@ -45,7 +48,7 @@ export function fmtDateTime(ts: number | null | undefined): string {
 export function fmtDate(ts: number | null | undefined): string {
   if (!ts) return '—';
   const ms = ts > 1e12 ? ts : ts * 1000;
-  return new Date(ms).toLocaleDateString(intlLocale());
+  return new Date(ms).toLocaleDateString(intlLocale(), {timeZone: BEIJING_TIME_ZONE});
 }
 
 /**
@@ -79,8 +82,8 @@ function calendarDaysAgo(d: Date): number {
   const now = new Date();
   // 用 Date.UTC 把两个本地日期归一到 UTC 零点再相减：这样得到的是**日历天**之差，
   // 不受夏令时（某些时区一天是 23/25 小时）与具体时刻影响。
-  const a = Date.UTC(d.getFullYear(), d.getMonth(), d.getDate());
-  const b = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate());
+  const a = Date.parse(`${beijingDayKey(d)}T00:00:00Z`);
+  const b = Date.parse(`${beijingDayKey(now)}T00:00:00Z`);
   return Math.round((b - a) / 86400000);
 }
 

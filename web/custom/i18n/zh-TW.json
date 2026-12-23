@@ -1,0 +1,6 @@
+{
+  "dailyQuotaCredit": "每日積分上限（0 = 不限）",
+  "dailyQuotaCreditHint": "北京時間每天 00:00 恢復，與累計額度分別生效。重設累計用量不會恢復今日額度。按實際扣費結算，進行中請求可能略超。",
+  "dailyCreditUsed": "今日積分 {used} / {quota}",
+  "dailyCreditReset": "下次恢復：{at}（北京時間）"
+}

@@ -597,6 +597,8 @@ app.include_router(system.router)
 app.include_router(models.router)
 app.include_router(playground.router)
 app.include_router(gateway.router)
+from .routers import poolbalance as poolbalance_router
+app.include_router(poolbalance_router.router)
 # 余额协议（/api/usage/token/ 与 /api/status）：客户端面板据此显示剩余额度
 app.include_router(balance.router)
 # Anthropic Messages API 兼容层（/v1/messages）——给只认该协议的客户端用

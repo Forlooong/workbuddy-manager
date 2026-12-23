@@ -52,7 +52,13 @@ _T_ALIAS_KEY = re.compile(
 
 
 def _load(locale: str) -> dict:
-    return json.loads((_LOCALES_DIR / f'{locale}.json').read_text(encoding='utf-8'))
+    base = json.loads((_LOCALES_DIR / f'{locale}.json').read_text(encoding='utf-8'))
+    extra = _ROOT / 'web' / 'custom' / 'i18n' / f'{locale}.json'
+    labels = json.loads(extra.read_text(encoding='utf-8'))
+    if labels.keys() & base['keys'].keys():
+        raise AssertionError(f'{locale}: upstream added a custom credit key')
+    base['keys'].update(labels)
+    return base
 
 
 def _backend_403_details() -> tuple[dict[str, str], list[str]]:

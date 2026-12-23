@@ -18,6 +18,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, upstreamsvc
 from ..services import grouppool, modelcatalog, modelmap, proxyroutes, tap as tap_svc, upstreamtimeout
+from ..custom import daily_credit, large_payload
 from ..config import _env_int
 from ..routers.security import get_config as get_security_config
 
@@ -275,19 +276,20 @@ async def _read_json_body(request: Request) -> tuple[dict | None, JSONResponse |
     if declared > limit:
         return None, _payload_too_large(limit)
 
-    chunks: list[bytes] = []
+    # Avoid joining a second copy of the entire upload. Keep the streaming limit.
+    data = bytearray()
     size = 0
     try:
         async for chunk in request.stream():
             size += len(chunk)
             if size > limit:
                 return None, _payload_too_large(limit)
-            chunks.append(chunk)
+            data.extend(chunk)
     except Exception:  # noqa: BLE001
         return None, _oai_error('读取请求体失败', 400)
 
     try:
-        body = json.loads(b''.join(chunks))
+        body = large_payload.decode(data, request.state)
     except Exception:  # noqa: BLE001
         return None, _oai_error('请求体不是合法 JSON', 400)
     if not isinstance(body, dict):
@@ -715,7 +717,7 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
             total = pt + ct
             # credit 一并传入：密钥的**积分额度**（issue #27）靠它累计。
             # 原先只记 token，积分用量就永远是 0，超限判定无从谈起。
-            keysvc.touch(key, ip, total, credit)
+            keysvc.touch(key, ip, total, credit, ts=log_ts)
             if total or credit:
                 # cache 两段与时刻一并传入（issue #380）：费用要按命中价 /
                 # 未命中价、以及高峰 / 空闲两档分别计价，缺任一样就只能估成
@@ -742,6 +744,11 @@ def _global_ip_blocked(ip: str) -> bool:
         for r in db.query('SELECT kind, cidr FROM ip_rules')
     ]
     return not iputil.evaluate(ip, rules, sec.get('mode', 'blacklist'))
+
+
+def authorize_read(request: Request) -> JSONResponse | None:
+    """Use the model-list authorization policy even for cached read responses."""
+    return _authorize(request, None, is_model_list=True)[2]
 
 
 def _authorize(request: Request, model: str | None,
@@ -804,7 +811,7 @@ def _authorize(request: Request, model: str | None,
             reject_status,
             getattr(reason, 'err_type', 'permission_error'),
             getattr(reason, 'code', 'forbidden'),
-            retry_after=60 if reject_status == 429 else None,
+            retry_after=getattr(reason, 'retry_after', 60) if reject_status == 429 else None,
         )
 
     limited, count = _rate_limited(key)
@@ -1067,6 +1074,7 @@ def key_usage(request: Request):
         'credits': allowance(key.get('quota_credit'), key.get('used_credit'), integral=False),
         # 今日 token（本地日期，次日 0 点恢复）；limit 为 None = 不限
         'daily_tokens': allowance(key.get('daily_quota'), key.get('daily_used_tokens')),
+        'daily_credits': daily_credit.allowance(key),
         'last_used_at': int(key.get('last_used_at') or 0),
         # 这几个数字是面板**已记录**的值，读取时刻即 snapshot_at；不是向上游现问的。
         'snapshot_at': now,

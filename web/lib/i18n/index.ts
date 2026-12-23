@@ -7,6 +7,7 @@
  * 组件里用 useT()（components 侧），非组件环境（lib/format.ts 这类纯函数）
  * 用这里的 t() —— 它读模块级的“当前语言”，由 I18nProvider 在渲染期同步。
  */
+import {withCreditLabels} from '@/custom/i18n';
 import {DEFAULT_LOCALE, type Locale} from './config';
 import zhCN from './locales/zh-CN.json';
 import zhTW from './locales/zh-TW.json';
@@ -41,11 +42,11 @@ export interface Dict {
 }
 
 const DICTS: Record<Locale, Dict> = {
-  'zh-CN': zhCN as Dict,
-  'zh-TW': zhTW as Dict,
-  en: en as Dict,
-  ja: ja as Dict,
-  ko: ko as Dict,
+  'zh-CN': withCreditLabels('zh-CN', zhCN) as Dict,
+  'zh-TW': withCreditLabels('zh-TW', zhTW) as Dict,
+  en: withCreditLabels('en', en) as Dict,
+  ja: withCreditLabels('ja', ja) as Dict,
+  ko: withCreditLabels('ko', ko) as Dict,
 };
 
 export type TParams = Record<string, string | number>;

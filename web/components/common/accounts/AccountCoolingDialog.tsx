@@ -6,6 +6,7 @@ import {useT} from '@/lib/i18n/provider';
 import {accountApi, errText} from '@/lib/api';
 import type {Account} from '@/lib/types';
 import {fmtDateTime, fmtRemain} from '@/lib/format';
+import {nextBeijingHour} from '@/lib/beijing-time';
 import {Button} from '@/components/ui/button';
 import {Input} from '@/components/ui/input';
 import {
@@ -60,13 +61,8 @@ export function AccountCoolingDialog({
     if (preset === '3d') return 3 * 86400;
     if (preset === '7d') return 7 * 86400;
     if (preset === 'next_04') {
-      const now = new Date();
-      const next4 = new Date(now);
-      if (now.getHours() >= 4) {
-        next4.setDate(next4.getDate() + 1);
-      }
-      next4.setHours(4, 0, 0, 0);
-      return Math.max(60, Math.floor((next4.getTime() - now.getTime()) / 1000));
+      const now = Date.now();
+      return Math.max(60, Math.floor((nextBeijingHour(4, now) - now) / 1000));
     }
     if (preset === 'custom') {
       const v = Math.max(1, parseInt(customVal, 10) || 1);

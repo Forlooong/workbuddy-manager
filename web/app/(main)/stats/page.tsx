@@ -1,5 +1,7 @@
 'use client';
 
+import {beijingHour} from '@/lib/beijing-time';
+
 import {useCallback, useState} from 'react';
 import {Activity, TrendingUp, KeyRound, Cpu, Wrench, RotateCcw, Coins, AlertTriangle, Server, CalendarDays, UserRound} from 'lucide-react';
 import {
@@ -241,7 +243,7 @@ export default function StatsPage() {
    *  · 多日 → 按天并补齐到窗口长度（缺的那天不再是「凭空消失」而是画成 0）。
    */
   const chartData: ChartPoint[] = spec.granularity === 'hour'
-    ? hourlySeries(hourly, hourlyTarget?.isToday ? new Date().getHours() : undefined)
+    ? hourlySeries(hourly, hourlyTarget?.isToday ? beijingHour() : undefined)
     : dailySeries(daily, d, todayKeyLocal());
 
   /** 今日失败总数（4xx + 5xx）。单独来自请求日志——用量汇总只含成功请求。 */

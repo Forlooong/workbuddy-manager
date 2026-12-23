@@ -4,11 +4,14 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import math
 import secrets
 import sqlite3
 import time
 
 from . import db
+from .custom import credit_ledger, daily_credit
+from .custom.daily_credit import daily_credit_period, daily_credit_used  # public compatibility
 from .iputil import ip_matches
 
 TOKEN_PREFIX = 'wbk_'
@@ -296,6 +299,7 @@ def _parse(row) -> dict:
         # 每日 token 限额：0 = 不限。已用量只算今天（本地日期），记账日不是今天即为 0。
         'daily_quota': int(_row_get(row, 'daily_quota') or 0),
         'daily_used_tokens': _daily_used(row),
+        **daily_credit.fields(row),
         'created_at': row['created_at'],
         'last_used_at': row['last_used_at'],
     }
@@ -341,6 +345,7 @@ def create_key(
     daily_quota: int = 0,
     custom_token: str | None = None,
     *,
+    daily_quota_credit: float = 0,
     _conn: sqlite3.Connection | None = None,
 ) -> dict:
     """创建一个密钥。返回含**明文 token** 的字典。
@@ -366,8 +371,8 @@ def create_key(
         else TOKEN_PREFIX + secrets.token_urlsafe(32)
     sql = ('INSERT INTO api_keys(name, key_hash, key_plain, prefix, enabled, expires_at, '
            'max_ips, ip_allowlist, models, realm, quota, used_tokens, quota_credit, '
-           'used_credit, created_at, upstream_id, daily_quota) '
-           'VALUES(?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?)')
+           'used_credit, created_at, upstream_id, daily_quota, daily_quota_credit) '
+           'VALUES(?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)')
     args = (
         name,
         _hash(token),
@@ -383,6 +388,7 @@ def create_key(
         int(time.time()),
         _norm_upstream_id(upstream_id),
         _norm_daily_quota(daily_quota),
+        daily_credit.normalize(daily_quota_credit),
     )
     if _conn is not None:
         try:
@@ -456,6 +462,8 @@ def update_key(key_id: int, patch: dict) -> dict | None:
         fields['quota_credit'] = _norm_credit_quota(patch['quota_credit'])
     if 'daily_quota' in patch:
         fields['daily_quota'] = _norm_daily_quota(patch['daily_quota'])
+    if 'daily_quota_credit' in patch:
+        fields['daily_quota_credit'] = daily_credit.normalize(patch['daily_quota_credit'])
     if 'upstream_id' in patch:
         # 显式传 null / 0 是**允许**的：管理员可以把密钥改回「默认上游」。
         # 与 realm 同口径，不能用真值判断（否则改不回默认上游）。
@@ -471,6 +479,7 @@ def delete_key(key_id: int) -> bool:
         return False
     db.execute('DELETE FROM api_keys WHERE id = ?', (key_id,))
     db.execute('DELETE FROM api_key_ips WHERE key_id = ?', (key_id,))
+    credit_ledger.remove(key_id)
     return True
 
 
@@ -718,6 +727,9 @@ def validate(key: dict, ip: str, model: str | None,
             f'密钥积分额度已用尽（已用 {key["used_credit"]:g} / 上限 {key["quota_credit"]:g}）',
             429, 'insufficient_quota', 'credit_quota_exhausted')
 
+    if reason := daily_credit.check(key, Rejection):
+        return reason
+
     allow = key['ip_allowlist']
     if allow and not any(ip_matches(ip, c) for c in allow):
         # 观感上像认证失败，但它不是「密钥错」而是「来源不对」，客户端原样显示
@@ -780,30 +792,29 @@ def validate(key: dict, ip: str, model: str | None,
     return None
 
 
-def touch(key: dict, ip: str, tokens: int = 0, credit: float | None = None) -> None:
+def touch(key: dict, ip: str, tokens: int = 0, credit: float | None = None, *, ts: int | None = None) -> None:
     """记账：来源 IP、最近使用、已用 token 与已用积分。
 
     credit 为本次调用的**真实扣费**（上游 usage.credit）。None / 0 表示上游
     没返回该字段（本版本之前的上游、或非计费端点）——**不计入而不是按 0 记**，
     与 request_logs.credit、usage_daily.credit 的口径一致。
     """
-    db.execute(
-        'INSERT OR IGNORE INTO api_key_ips(key_id, ip, first_seen) VALUES(?, ?, ?)',
-        (key['id'], ip, int(time.time())),
-    )
-    db.execute('UPDATE api_keys SET last_used_at = ? WHERE id = ?', (int(time.time()), key['id']))
-    if tokens:
-        db.execute('UPDATE api_keys SET used_tokens = used_tokens + ? WHERE id = ?', (tokens, key['id']))
-        # 每日已用：记账日是今天就累加，否则从本次开始重新计（跨天自动归零）。
-        # 单条 UPDATE 完成判断与累加，并发请求不会互相覆盖。
-        today = db.day_of()
-        db.execute(
-            'UPDATE api_keys SET '
-            '  daily_used_tokens = CASE WHEN daily_used_day = ? '
-            '    THEN daily_used_tokens + ? ELSE ? END, '
-            '  daily_used_day = ? '
-            'WHERE id = ?',
-            (today, tokens, tokens, today, key['id']))
-    if credit:
-        db.execute('UPDATE api_keys SET used_credit = used_credit + ? WHERE id = ?',
-                   (float(credit), key['id']))
+    now = int(time.time()) if ts is None else ts
+    charge = float(credit or 0)
+    if not math.isfinite(charge) or charge < 0:
+        raise ValueError('扣费必须为非负有限数值')
+    with db._lock:
+        conn = db.connect()
+        with conn:
+            conn.execute('INSERT OR IGNORE INTO api_key_ips(key_id, ip, first_seen) VALUES(?,?,?)',
+                         (key['id'], ip, now))
+            conn.execute('UPDATE api_keys SET last_used_at=?, used_tokens=used_tokens+?, '
+                         'used_credit=used_credit+? WHERE id=?', (now, tokens, charge, key['id']))
+            if tokens:
+                day = db.day_of(now)
+                conn.execute(
+                    'UPDATE api_keys SET daily_used_tokens = CASE WHEN daily_used_day = ? '
+                    'THEN daily_used_tokens + ? ELSE ? END, daily_used_day = ? WHERE id = ?',
+                    (day, tokens, tokens, day, key['id']))
+            if charge:
+                credit_ledger.add(conn, key['id'], daily_credit_period(now)[0], charge)

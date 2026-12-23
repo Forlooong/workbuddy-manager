@@ -1,3 +1,5 @@
+import {beijingDayKey} from '../custom/time/calendar.js';
+
 /**
  * 用量趋势图的**粒度与形态**（纯函数，可被 Node 直接测）。
  *
@@ -128,9 +130,9 @@ function utcMidnightToDayKey(ms: number): string {
   return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
 }
 
-/** 本地时区的今天（`YYYY-MM-DD`）—— 与后端 day_of() 同一口径 */
+/** 按北京时间显示今天（`YYYY-MM-DD`） */
 export function todayKeyLocal(now: Date = new Date()): string {
-  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+  return beijingDayKey(now);
 }
 
 /** `YYYY-MM-DD` 加减天数（纯日期运算，走 UTC 零点，不受夏令时影响） */

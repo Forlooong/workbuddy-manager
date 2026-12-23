@@ -1,5 +1,6 @@
 'use client';
 
+import {DailyCreditEditor, DailyCreditUsage, dailyCreditExhausted} from '@/custom/components/DailyCredit';
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {KeyRound, Plus, Trash2, Ban, CircleCheck, Pencil, RotateCcw, Copy, Check, Loader2} from 'lucide-react';
 import {useHeartbeat} from '@/lib/use-heartbeat';
@@ -67,6 +68,7 @@ interface FormState {
   quotaCredit: string;
   /** 每日 token 限额：0 = 不限，按服务器本地日期每天 0 点恢复 */
   dailyQuota: string;
+  dailyQuotaCredit: string;
   /** 版本归属：'cn' | 'global' | ''（不限制，仅存量密钥） */
   realm: Realm | '';
   /** 绑定的上游（账号池分组）：null = 默认上游。见 server/upstreamsvc.py */
@@ -90,6 +92,7 @@ const emptyForm: FormState = {
   quota: '0',
   quotaCredit: '0',
   dailyQuota: '0',
+  dailyQuotaCredit: '0',
   realm: 'cn',
   upstream_id: null,
   customToken: '',
@@ -259,6 +262,7 @@ export default function KeysPage() {
       quota: String(k.quota ?? 0),
       quotaCredit: String(k.quota_credit ?? 0),
       dailyQuota: String(k.daily_quota ?? 0),
+      dailyQuotaCredit: String(k.daily_quota_credit ?? 0),
       realm: k.realm || '',
       upstream_id: k.upstream_id ?? null,
       // 编辑时不可自定义（换 token 等于换一把密钥，已有客户端会立刻失效）
@@ -288,6 +292,7 @@ export default function KeysPage() {
         quota: Number(form.quota) || 0,
         quota_credit: Number(form.quotaCredit) || 0,
         daily_quota: Math.max(0, Math.floor(Number(form.dailyQuota) || 0)),
+        daily_quota_credit: Number(form.dailyQuotaCredit) || 0,
         // '' 是有意义的取值（不限制版本），必须照传——后端以它区分
         // 「存量密钥，两版都能调」与「限定了某一版」
         //
@@ -658,7 +663,8 @@ export default function KeysPage() {
               const overQuota =
                 (!!k.quota && k.used_tokens >= k.quota) ||
                 (!!k.quota_credit && k.used_credit >= k.quota_credit) ||
-                (!!k.daily_quota && (k.daily_used_tokens ?? 0) >= k.daily_quota);
+                (!!k.daily_quota && (k.daily_used_tokens ?? 0) >= k.daily_quota) ||
+                dailyCreditExhausted(k);
               return (
                 <TableRow key={k.id} className="border-b border-border/40">
                   <TableCell className="pl-4 text-sm font-medium">
@@ -765,6 +771,7 @@ export default function KeysPage() {
                               })}
                             </span>
                           )}
+                          <DailyCreditUsage item={k} />
                         </span>
                       );
                     })()}
@@ -980,6 +987,11 @@ export default function KeysPage() {
                   </p>
                 </div>
               </div>
+              <DailyCreditEditor
+                editing={editing}
+                value={form.dailyQuotaCredit}
+                onChange={(dailyQuotaCredit) => setForm({...form, dailyQuotaCredit})}
+              />
               <div className="space-y-1.5">
                 <Label className="text-[11px] text-muted-foreground">{t('keys.ipWhitelist')}</Label>
                 <Textarea

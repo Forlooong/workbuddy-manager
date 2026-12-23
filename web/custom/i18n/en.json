@@ -1,0 +1,6 @@
+{
+  "dailyQuotaCredit": "Daily credit limit (0 = unlimited)",
+  "dailyQuotaCreditHint": "Resets at 00:00 Beijing time. Cumulative limits still apply. Resetting cumulative usage does not reset today. Billed on completion; in-flight requests may slightly exceed the limit.",
+  "dailyCreditUsed": "Today: {used} / {quota} credits",
+  "dailyCreditReset": "Next reset: {at} (Beijing time)"
+}

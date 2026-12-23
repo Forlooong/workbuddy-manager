@@ -1,0 +1,6 @@
+{
+  "dailyQuotaCredit": "1日のクレジット上限（0 = 無制限）",
+  "dailyQuotaCreditHint": "毎日北京時間00:00に更新。累計上限とは別に適用され、累計使用量のリセットでは当日枠は戻りません。処理中の請求で上限を少し超える場合があります。",
+  "dailyCreditUsed": "本日 {used} / {quota} クレジット",
+  "dailyCreditReset": "次回更新：{at}（北京時間）"
+}

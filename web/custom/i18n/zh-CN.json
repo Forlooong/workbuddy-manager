@@ -1,0 +1,6 @@
+{
+  "dailyQuotaCredit": "每日积分上限（0 = 不限）",
+  "dailyQuotaCreditHint": "北京时间每天 00:00 恢复，与累计额度分别生效。重置累计用量不会恢复今日额度。按上游实际扣费结算，在途请求可能略超。",
+  "dailyCreditUsed": "今日积分 {used} / {quota}",
+  "dailyCreditReset": "下次恢复：{at}（北京时间）"
+}

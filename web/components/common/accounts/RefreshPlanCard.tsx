@@ -1,5 +1,7 @@
 'use client';
 
+import {beijingDayKey} from '@/lib/beijing-time';
+
 import {useCallback, useEffect, useRef, useState} from 'react';
 import {CalendarClock, Loader2, Play, Plus, RotateCcw, Save, TriangleAlert, X} from 'lucide-react';
 import {accountApi, errText, settingsApi} from '@/lib/api';
@@ -669,7 +671,7 @@ function DailyTasksSection({onRan}: {onRan?: () => void}) {
     );
   }
 
-  const today = new Date().toLocaleDateString('sv-SE');
+  const today = beijingDayKey();
   const unreadableMsg = upError || (upCfg && upCfg.available === false ? upCfg.error : undefined);
 
   return (

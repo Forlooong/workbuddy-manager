@@ -43,6 +43,7 @@ from ..services import grouppool, tap as tap_svc, upstreamtimeout
 # Anthropic 的 `signature` 与 Responses 的 `encrypted_content` 语义完全相同——
 # 都是「客户端原样搬来搬去的不透明串」，两边编解码必须一致，否则同一轮对话在
 # 两套协议间切换时凭据解不开。
+from ..custom import large_payload
 from . import gateway, responses
 
 logger = logging.getLogger('workbuddy.anthropic')
@@ -257,7 +258,10 @@ def _authorize(request: Request, model: str | None, *,
         # 「IP 访问日志」里**完全看不到**（只有 gateway 那条路记），两套协议
         # 的审计口径不一致。原因码复用 gateway 的归类，避免两处写法漂移。
         gateway._log_ip(ip, path, True, ua, gateway._key_reject_code(reason, model is None))
-        return None, ip, _err(reason, status, getattr(reason, 'err_type', 'permission_error'))
+        response = _err(reason, status, getattr(reason, 'err_type', 'permission_error'))
+        if status == 429 and getattr(reason, 'retry_after', None):
+            response.headers['Retry-After'] = str(reason.retry_after)
+        return None, ip, response
 
     limited, _count = gateway._rate_limited(key)
     if limited:
@@ -1141,8 +1145,15 @@ async def messages(request: Request):
     # ── 流式 ────────────────────────────────────────────────
     client = grouppool.upstream_client(upstream, upstreamtimeout.read_timeout_seconds(), connect=5)
     try:
-        req = client.build_request('POST', url, json=payload,
-                                   headers=up_headers)
+        # Drop the two request trees before waiting if trace recording is disabled.
+        if trace_id is None:
+            body = client_body = None
+        req = client.build_request(
+            'POST', url, headers=up_headers,
+            **large_payload.request_body(payload, request.state, native=isinstance(client, grouppool.GroupPoolClient)),
+        )
+        if trace_id is None:
+            payload = None
         resp = await client.send(req, stream=True)
     except Exception as exc:  # noqa: BLE001
         await client.aclose()
@@ -1318,14 +1329,15 @@ async def messages(request: Request):
                     usage=usage, first_token=first_token_ms, first_frame=first_frame_ms,
                     effort=effort, account=picked_account,
                 )
-                tap_svc.capture(
-                    body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                    path='/v1/messages', protocol='anthropic', status=status_code,
-                    latency_ms=latency, first_token_ms=first_token_ms, stream=True,
-                    text=raw_stream.text(), usage=usage, error=error_text,
-                    upstream_body=payload, upstream_headers=up_headers,
-                    trace_id=trace_id, client_response=client_stream.text() or None,
-                )
+                if trace_id is not None:
+                    tap_svc.capture(
+                        body=client_body, headers=request.headers.items(), key=key, ua=ua,
+                        path='/v1/messages', protocol='anthropic', status=status_code,
+                        latency_ms=latency, first_token_ms=first_token_ms, stream=True,
+                        text=raw_stream.text(), usage=usage, error=error_text,
+                        upstream_body=payload, upstream_headers=up_headers,
+                        trace_id=trace_id, client_response=client_stream.text() or None,
+                    )
 
     return StreamingResponse(gen(), status_code=200, media_type='text/event-stream')
 

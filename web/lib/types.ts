@@ -508,6 +508,10 @@ export interface ApiKey {
   daily_quota: number;
   /** 今天（服务器本地日期）已用的 token，次日 0 点归零 */
   daily_used_tokens: number;
+  /** 每日积分按北京时间归日；0 = 不限，和累计额度独立。 */
+  daily_quota_credit?: number;
+  daily_used_credit?: number;
+  daily_reset_at?: number;
   /**
    * 绑定的上游接入点（多上游 / 分组隔离）；null = 默认上游。
    *

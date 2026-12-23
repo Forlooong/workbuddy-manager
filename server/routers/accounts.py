@@ -1755,6 +1755,12 @@ async def refresh_all_credits(
     if force and str(user.get('role') or '') != 'admin':
         raise HTTPException(status_code=403, detail='刷新积分需要管理员权限')
 
+    return await query_account_credits(upstream_id, force=force, file=file)
+
+
+async def query_account_credits(upstream_id: int | None, *, force: bool = False,
+                                file: str | None = None) -> dict:
+    """Shared balance reader. The calling route enforces permissions before entry."""
     base_dir = _require_dir(_group(upstream_id))
     accounts = wb2api.list_auth_accounts(base_dir)
     # 直呼路由函数（测试 / 内部复用）时拿到的是 FastAPI 的 Query 哨兵，不是 str；

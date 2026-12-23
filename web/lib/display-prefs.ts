@@ -1,3 +1,5 @@
+import {beijingDayKey} from '../custom/time/calendar.js';
+
 /**
  * 界面显示偏好：存在**浏览器本地**（localStorage），不落后端。
  *
@@ -209,9 +211,9 @@ export function groupExpiriesByDay(expiries: CreditExpiry[]): CreditExpiry[] {
   const byDay = new Map<string, CreditExpiry>();
   for (const e of expiries) {
     const d = new Date(e.at * 1000);
-    // 用本地年月日作 key。不要用 `at / 86400`：那是 UTC 日切，
+    // 用北京时间年月日作 key。不要用 `at / 86400`：那是 UTC 日切，
     // 东八区会把当天 08:00 前的到期算进前一天。
-    const key = `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+    const key = beijingDayKey(d);
     const cur = byDay.get(key);
     if (cur) {
       cur.amount += e.amount;
