@@ -1,0 +1,162 @@
+name: Fork stable release
+on:
+  schedule:
+    - cron: '23 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Publish a new fork revision even if upstream is unchanged
+        type: boolean
+        default: false
+
+permissions: {}
+concurrency:
+  group: fork-stable
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    if: github.repository == 'Forlooong/workbuddy-manager' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      base: ${{ steps.plan.outputs.base }}
+      candidate: ${{ steps.plan.outputs.candidate }}
+      branch: ${{ steps.plan.outputs.branch }}
+      resolution: ${{ steps.plan.outputs.resolution }}
+      upstream: ${{ steps.plan.outputs.upstream }}
+      release: ${{ steps.plan.outputs.release }}
+      digest: ${{ steps.plan.outputs.digest }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 0
+      - id: plan
+        env:
+          REBUILD: ${{ inputs.rebuild }}
+        run: python3 -I fork-ci/plan.py
+      - if: steps.plan.outputs.pending
+        env:
+          PENDING: ${{ steps.plan.outputs.pending }}
+        run: echo "Pending resolution on [$PENDING](https://github.com/$GITHUB_REPOSITORY/tree/$PENDING)" >> "$GITHUB_STEP_SUMMARY"
+
+  check:
+    needs: prepare
+    if: needs.prepare.outputs.candidate != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.pack.outputs.digest }}
+    env:
+      CANDIDATE: ${{ needs.prepare.outputs.candidate }}
+      UPSTREAM: ${{ needs.prepare.outputs.upstream }}
+      RELEASE: ${{ needs.prepare.outputs.release }}
+      EXPECTED: ${{ needs.prepare.outputs.digest }}
+      NEXT_TELEMETRY_DISABLED: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ needs.prepare.outputs.candidate }}
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: '24'
+      - name: Check source and install dependencies
+        run: |
+          python dev/scan_privacy.py
+          python -m pip install -q -r server/requirements.txt
+          npm ci --prefix web --ignore-scripts --no-audit --no-fund
+      - name: Test Manager, custom quotas, transports and disconnects
+        run: |
+          export WB_DATA_DIR="$RUNNER_TEMP/manager-tests" WB_AUTH_DIR="$RUNNER_TEMP/auth"
+          mkdir -p "$WB_DATA_DIR" "$WB_AUTH_DIR"
+          python -m unittest server.tests.test_daily_credit_quota server.tests.test_key_daily_quota \
+            server.tests.test_web_i18n server.tests.test_gateway_body_limit server.tests.test_issue481_client_disconnect \
+            server.tests.test_issue56_viewer_credits server.tests.test_anthropic_stream_errors server.tests.test_anthropic_messages \
+            server.tests.test_token_renew server.tests.test_native_upstream server.tests.test_balance_api
+          python server/tests/check_stream_payload.py
+      - name: Test web and build static export
+        run: |
+          TZ=America/Los_Angeles node --test web/lib/*.test.mjs
+          NEXT_OUTPUT_EXPORT=1 npm --prefix web run build
+      - id: pack
+        run: python fork-ci/package.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: stable-${{ github.run_attempt }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 2
+
+  publish:
+    needs: [prepare, check]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      CANDIDATE: ${{ needs.prepare.outputs.candidate }}
+      BASE: ${{ needs.prepare.outputs.base }}
+      UPSTREAM: ${{ needs.prepare.outputs.upstream }}
+      RELEASE: ${{ needs.prepare.outputs.release }}
+      EXPECTED: ${{ needs.check.outputs.digest }}
+      RESOLUTION: ${{ needs.prepare.outputs.resolution }}
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: stable-${{ github.run_attempt }}
+          path: dist
+      - name: Verify artifacts and publish a complete release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          export GH_REPO="$GITHUB_REPOSITORY"
+          file="workbuddy-manager-$RELEASE.tar.gz"
+          [[ "$EXPECTED" =~ ^[a-f0-9]{64}$ ]]
+          [[ "$(sha256sum "dist/$file" | cut -d' ' -f1)" == "$EXPECTED" ]]
+          [[ "$(cat dist/SHA256SUMS)" == "$EXPECTED  $file" ]]
+          [[ "$(gh api "$repo/commits/main" --jq .sha)" == "$BASE" ]]
+          [[ "$(gh api repos/ithtelab/workbuddy-manager/releases/latest --jq .tag_name)" == "$UPSTREAM" ]]
+          if [[ "$BASE" != "$CANDIDATE" ]]; then
+            gh api -X PATCH "$repo/git/refs/heads/main" -f sha="$CANDIDATE" -F force=false --silent
+          fi
+          [[ "$(gh api "$repo/commits/main" --jq .sha)" == "$CANDIDATE" ]]
+          # Recover only a draft left by this workflow for the exact candidate.
+          if gh release view "$RELEASE" --json isDraft,targetCommitish > prior.json 2>/dev/null; then
+            jq -e --arg sha "$CANDIDATE" '.isDraft and .targetCommitish == $sha' prior.json
+            gh release upload "$RELEASE" "dist/$file" dist/SHA256SUMS --clobber
+            gh release edit "$RELEASE" --notes "基于官方 $UPSTREAM。面板升级包 SHA-256 为 $EXPECTED。"
+          else
+            gh release create "$RELEASE" --target "$CANDIDATE" --draft --title "WorkBuddy Manager $RELEASE" \
+            --notes "基于 [官方 $UPSTREAM](https://github.com/ithtelab/workbuddy-manager/releases/tag/$UPSTREAM)，保留每日积分限额、北京时间、号池余额和大请求优化。面板升级包 SHA-256 为 \`$EXPECTED\`。" \
+            "dist/$file" dist/SHA256SUMS
+          fi
+          rid=$(gh release view "$RELEASE" --json databaseId --jq .databaseId)
+          [[ "$(gh api "$repo/releases/$rid" --jq '.assets | length')" == 2 ]]
+          [[ "$(gh api "$repo/releases/$rid" --jq '.assets[] | select(.name | endswith(".tar.gz")) | .digest')" == "sha256:$EXPECTED" ]]
+          gh release edit "$RELEASE" --draft=false --latest
+          if gh api "$repo/git/ref/heads/$RESOLUTION" --silent 2>/dev/null; then
+            gh api -X DELETE "$repo/git/refs/heads/$RESOLUTION" --silent
+          fi
+
+  cleanup:
+    needs: [prepare, check, publish]
+    if: always() && needs.prepare.outputs.branch != ''
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ needs.prepare.outputs.branch }}
+        run: gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH" --silent
