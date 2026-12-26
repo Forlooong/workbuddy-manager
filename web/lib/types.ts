@@ -111,11 +111,13 @@ export interface Account {
   poolUnknown?: boolean;
   /** 已知上游不会加载该文件时的原因（空 = 未发现明显问题） */
   invalid_reason?: string;
+  /** panel_disabled 仅表示改名停用导致未入池，不是登录态失效。 */
+  invalid_reason_code?: 'panel_disabled';
   /**
-   * 登录态被上游作废（billing 连续返回 401，issue #490）。
+   * 积分查询或刷新令牌连续收到明确的认证拒绝（issue #490）。
    *
    * 为 true 时后端已把 `credits` 置空（旧快照会误导），界面应显示「需重登」
-   * 而不是一个看起来正常的余额。重新登录成功或任意一次积分查询成功后自动清除。
+   * 而不是一个看起来正常的余额。重登、刷新令牌或积分查询成功后自动清除。
    */
   needs_relogin?: boolean;
   /**
@@ -146,7 +148,7 @@ export interface Account {
   manual_reason?: string;
   /** 账号所属版本（cn / global）；存量账号按域名回退，无该字段时视为 cn */
   realm?: 'cn' | 'global';
-  /** 该版本是否支持签到体系（国际版没有） */
+  /** 国内版与国际版个人账号支持签到，企业账号不支持。 */
   checkin_supported?: boolean;
   /** auth 文件里的 domain，便于确认归属 */
   domain?: string;
@@ -159,6 +161,8 @@ export interface AccountsResponse {
   pool_synced?: number;
   /** 上游是否可达 */
   pool_available?: boolean;
+  /** 是否由面板直接管理同址分组的独立账号池。 */
+  local_group_pool?: boolean;
   /**
    * 分组上下文（多账号池）：这次列表来自哪个分组。默认分组也带这个字段
    * （is_default = true）——界面靠它标注「本列表属于哪一组」。
@@ -183,6 +187,39 @@ export interface RefreshPlan {
   hour: number;
   last_run: number;
   next_run: number | null;
+}
+
+/** 额度排队对所有分组共用配置，国内版和国际版分别计算名额。 */
+export interface CreditQueuePlan {
+  enabled: boolean;
+  slots: number;
+  threshold: number;
+  interval_minutes: number;
+  revision: string;
+}
+
+export interface CreditQueueStatus {
+  plan: CreditQueuePlan;
+  running: boolean;
+  restoring: boolean;
+  groups: Array<{
+    id: number;
+    name: string;
+    reason: string;
+    managed: number;
+    pending: number;
+    exempt: number;
+    last_round: null | {
+      at: number;
+      active: number | null;
+      enabled: number;
+      disabled: number;
+      failed: number;
+      unknown: number;
+      restore: boolean;
+      reason: string;
+    };
+  }>;
 }
 
 /** 每日任务计划里的单个任务（签到 / 领取补偿 / 领奖 / 做任务） */
@@ -553,6 +590,8 @@ export interface ApiKey {
   used_credit: number;
   /** 每日 token 限额：0 = 不限；与 quota 各自独立，任一超限即拒绝 */
   daily_quota: number;
+  /** 每分钟请求数上限，0 继承部署默认值。 */
+  rpm_limit: number;
   /** 今天（服务器本地日期）已用的 token，次日 0 点归零 */
   daily_used_tokens: number;
   /** 每日积分按北京时间归日；0 = 不限，和累计额度独立。 */
@@ -793,6 +832,8 @@ export interface RequestLog {
    * 稍后刷新即有）。null 也可能是「日志已滚掉」或「上游没在跑容器」。
    */
   account: string | null;
+  /** false 表示无需回填。旧版 API 缺少该字段时沿用原有提示。 */
+  account_expected?: boolean;
 }
 
 export interface UsagePoint {
@@ -1106,7 +1147,13 @@ export interface IpAccessLog {
 export interface SecurityConfig {
   enabled: boolean;
   mode: 'whitelist' | 'blacklist';
+  /** 所有密钥共享的每分钟请求数上限，0 关闭。 */
+  global_rpm: number;
+  /** 部署级单密钥默认值，只读。 */
+  default_rpm: number;
 }
+
+export type SecurityUpdate = Pick<SecurityConfig, 'enabled' | 'mode'> | Pick<SecurityConfig, 'global_rpm'>;
 
 export interface UserItem {
   username: string;
@@ -1542,6 +1589,18 @@ export interface GatewayCors {
   admin_origins: string[];
 }
 
+/** 图片预算按 Base64 数据长度计。仅 mode 可写，阈值和保留范围由网关返回。 */
+export interface ImageBudget {
+  mode: 'off' | 'auto' | 'on';
+  available: boolean;
+  trigger_count: number;
+  trigger_total_bytes: number;
+  trigger_single_bytes: number;
+  keep_current: number;
+  keep_history: number;
+  max_history: number;
+}
+
 /** 更新日志中的一条（level 1 = 二级缩进，作为子项展示） */
 export interface ChangelogItem {
   level: number;
@@ -1921,6 +1980,14 @@ export interface DatabaseCompactResult {
 }
 
 /* ── 页面监控（watchdog）──────────────────────────────── */
+/** 账号重登提醒独立于网页改版监控，机器人密钥不回传。 */
+export interface WeComConfig {
+  enabled: boolean;
+  configured: boolean;
+  last_attempt_at: number | null;
+  last_ok: boolean | null;
+}
+
 /**
  * 监控目标。`kind` 决定「比什么」：
  *   · `html`   —— 页面结构行（标签 + 可见文本）；

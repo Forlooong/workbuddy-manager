@@ -29,6 +29,7 @@ import {notify} from '@/lib/toast';
 import {useI18n, useT} from '@/lib/i18n/provider';
 import {RichText} from '@/lib/i18n/rich-text';
 import {useRealm} from '@/lib/realm-context';
+import {CreditQueueSection} from './CreditQueueSection';
 import {UpstreamReloadNotice} from '@/components/common/settings/UpstreamReloadNotice';
 import {Button} from '@/components/ui/button';
 import {Input} from '@/components/ui/input';
@@ -286,6 +287,7 @@ export function RefreshPlanCard({onRan}: {onRan?: () => void}) {
       <div className="border-t border-border/60 pt-3">
         <DailyTasksSection onRan={onRan} />
       </div>
+      <CreditQueueSection />
     </section>
   );
 }

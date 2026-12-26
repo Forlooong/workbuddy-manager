@@ -34,6 +34,7 @@ import {RichText} from '@/lib/i18n/rich-text';
 import {settingsApi, upstreamApi, errText} from '@/lib/api';
 import {useAsyncAll} from '@/lib/use-async-data';
 import {UpstreamEndpoints} from '@/components/settings/UpstreamEndpoints';
+import {AccountRiskReview} from '@/components/common/accounts/AccountRiskWarnings';
 import {hoursToText, parseHours} from '@/lib/upstream-schedule';
 import {
   DEFAULT_SETTINGS_TAB,
@@ -56,10 +57,12 @@ import {UpdatePanel} from '@/components/common/settings/UpdatePanel';
 import {PgSyncPanel} from '@/components/common/settings/PgSyncPanel';
 import {DatabaseMaintenancePanel} from '@/components/common/settings/DatabaseMaintenancePanel';
 import {GatewayCorsPanel} from '@/components/common/settings/GatewayCorsPanel';
+import {ImageBudgetPanel} from '@/components/common/settings/ImageBudgetPanel';
 import {ProxyPanel} from '@/components/common/settings/ProxyPanel';
 import {TokensPanel} from '@/components/common/settings/TokensPanel';
 import {ChangelogPanel} from '@/components/common/settings/ChangelogPanel';
 import {WatchdogPanel} from '@/components/common/settings/WatchdogPanel';
+import {WeComPanel} from '@/components/common/settings/WeComPanel';
 import {PricingPanel} from '@/components/common/settings/PricingPanel';
 import {UpstreamReloadNotice} from '@/components/common/settings/UpstreamReloadNotice';
 import {CopyButton} from '@/components/ui/copy-button';
@@ -1226,18 +1229,11 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
 
         {/* ═══ 上游配置 ═══ */}
         <TabsContent value="upstream" className="mt-3 space-y-3">
-          {/* 账号保护预警。原先挂在仪表盘与账号页的**页头正上方**，两页都是
-              「每天要看一眼」的页面，于是一条只在**真出事时**才有意义的提示，
-              把最显眼的位置长期占着 —— 而且它列的是历史异常记录（签到 500、
-              积分 429 之类），实测能堆到上百条，与「有没有账号被暂停」不是
-              一回事（issue #374 之后加了收起，仍然压着页头）。
-              挪到这里：这一页就是账号保护策略的配置处（连续失败自动暂停、
-              账号冷却、账号管理接口都在下面），预警与它解释的策略同处，
-              属于「要查的时候来找」而非「天天挡路」。 */}
           {/* 多上游（账号池分组）：密钥绑定上游 = 请求只走那个池，见 server/upstreamsvc.py。
               放在 config.json 字段之前：它是「本端接了几个上游」的清单，
               而下面那批字段描述的是**默认上游自身**的配置。 */}
           <UpstreamEndpoints />
+          <AccountRiskReview />
           {upstreamError && (
             <div className="flex items-start gap-2.5 rounded-[20px] border border-amber-500/30 bg-amber-500/10 p-4">
               <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
@@ -2116,10 +2112,12 @@ export default function SettingsLayout({children}: {children: React.ReactNode}) 
           {/* 网关跨域（issue #445）：这是本服务自身的入站策略，与上游 config.json
               无关，所以放在「系统」而不是「上游」。 */}
           <GatewayCorsPanel />
+          {isAdmin && <ImageBudgetPanel />}
         </TabsContent>
 
         {/* ═══ 页面监控 ═══ */}
         <TabsContent value="watchdog" className="mt-4 space-y-4">
+          <WeComPanel />
           <WatchdogPanel />
         </TabsContent>
 
