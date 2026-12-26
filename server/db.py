@@ -122,6 +122,8 @@ CREATE TABLE IF NOT EXISTS api_keys (
   -- 未结算视频任务占用的 token 预留下限（每槽 1 token）。只参与 validate，
   -- 不计入 used_tokens；任务终态时释放，避免重置用量后出现负数。
   reserved_video_tokens INTEGER NOT NULL DEFAULT 0,
+  -- 每分钟请求数上限。0 沿用部署的 WB_GATEWAY_RATE_PER_MIN。
+  rpm_limit         INTEGER NOT NULL DEFAULT 0,
   -- 每日 token 限额：0 = 不限。与总额度 quota 各自独立，任一超限即拒绝。
   -- daily_used_tokens 只记 daily_used_day 那一天（本地日期，与 usage_daily 同口径）；
   -- 日期一变即视为 0，不需要定时任务去清零。
@@ -946,6 +948,7 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ('api_keys', 'quota_credit', 'REAL NOT NULL DEFAULT 0'),
     ('api_keys', 'used_credit', 'REAL NOT NULL DEFAULT 0'),
     ('api_keys', 'reserved_video_tokens', 'INTEGER NOT NULL DEFAULT 0'),
+    ('api_keys', 'rpm_limit', 'INTEGER NOT NULL DEFAULT 0'),
     # 每日 token 限额。存量密钥为 0 = **不限**，行为不变。
     # 已用量按本地日期记在 daily_used_day 名下，跨天自动归零（读时判断，写时重置）。
     ('api_keys', 'daily_quota', 'INTEGER NOT NULL DEFAULT 0'),
@@ -1693,7 +1696,14 @@ def prune_older_than(table: str, cutoff: int) -> int:
     with _lock:
         conn = connect()
         try:
-            cur = conn.execute(f'DELETE FROM {table} WHERE ts < ?', (int(cutoff),))
+            if table == 'account_risk_events':
+                # 本地分组没有独立网关可重新同步。活动保护的最后一次事件同时是
+                # 暂停状态，清理历史不能代替管理员解除复核。旧轮次仍按期清理。
+                cur = conn.execute('''DELETE FROM account_risk_events WHERE ts < ? AND NOT (
+                    operation='token_refresh' AND http_status=429 AND ts=last_failure_at
+                    AND (needs_review=1 OR pause_until>?))''', (int(cutoff), int(time.time())))
+            else:
+                cur = conn.execute(f'DELETE FROM {table} WHERE ts < ?', (int(cutoff),))
         except Exception:
             # 同 execute()：失败必须回滚，否则写锁会一直挂在共享连接上。
             try:
@@ -2250,7 +2260,8 @@ def settle_studio_video_log(**fields: object) -> bool:
                 return False
             if row is None:
                 payload = dict(fields)
-                payload.update(key_id=None, task_id=task_id, protocol='video', settled=1)
+                payload.update(key_id=None, task_id=task_id, protocol='video', settled=1,
+                               realm=realm_of_model(fields.get('mapped_model') or fields.get('model')))
                 _insert_request_log(conn, payload)
             else:
                 updates = {
@@ -2265,8 +2276,12 @@ def settle_studio_video_log(**fields: object) -> bool:
                     'task_status': _clean(fields.get('task_status'), 32) or row['task_status'],
                     'settled': 1,
                 }
-                if fields.get('model'):
+                # 复查回执可能只带裸名，不能覆盖提交时指定的域。没有本地提交
+                # 记录、先遇到查询失败时，才根据终态回执补回模型和版本。
+                if not row['model'] and fields.get('model'):
                     updates['model'] = _clean(fields.get('model'), 128)
+                    updates['realm'] = realm_of_model(row['mapped_model'] or updates['model'])
+                    updates['account_expected'] = fields.get('account_expected', 1)
                 assignments = ', '.join(f'{name} = ?' for name in updates)
                 conn.execute(f'UPDATE request_logs SET {assignments} WHERE id = ?',
                              (*updates.values(), row['id']))
@@ -2368,15 +2383,21 @@ def _pick_account_row(rows, total_ms, tok: int | None = None):
     return scored[0][1]
 
 
-def _account_model_queries(model: str) -> Iterable[tuple[str, tuple[str, ...]]]:
+def _account_model_queries(model: str, *, media: bool = False) -> Iterable[tuple[str, tuple[str, ...]]]:
     """按优先级生成固定 SQL 条件和绑定值，普通、延迟和无账号事件共用。
 
     v2.12.7 的限定国内版密钥会把裸名补成 cn:x 后转发，日志仍记 x。
     带域事件只比对实际转发的名字：别名 x 可能指向 global:x，不能让 cn:x
     通过原始请求名命中它。历史行没有映射名时才取原名。
     """
+    if media and ':' not in model:
+        # 上游媒体流水记的是去掉域前缀的模型名。按实际转发名比对，不能让已被
+        # 映射去其他模型的别名参与匹配。多个域的候选仍需按时间和耗时消歧。
+        yield "COALESCE(NULLIF(r.mapped_model, ''), r.model) IN (?, ?, ?)", (
+            model, f'cn:{model}', f'global:{model}')
+        return
     if not model.startswith(('cn:', 'global:')):
-        # 无前缀事件沿用原来的别名兼容规则。
+        # 无前缀聊天事件沿用原来的别名兼容规则。
         yield '(r.mapped_model = ? OR r.model = ?)', (model, model)
         return
     effective = "COALESCE(NULLIF(r.mapped_model, ''), r.model) = ?"
@@ -2387,7 +2408,7 @@ def _account_model_queries(model: str) -> Iterable[tuple[str, tuple[str, ...]]]:
         yield effective, (bare,)
 
 
-def _account_candidates(conn: sqlite3.Connection, ts: int, model: str, *,
+def _account_candidates(conn: sqlite3.Connection, ts: int, model: str, entry: dict, *,
                         no_account: bool = False) -> list[sqlite3.Row]:
     """某个上游事件的候选请求行：±3 秒、同模型、本该有账号、还没被事件占用。
 
@@ -2400,12 +2421,27 @@ def _account_candidates(conn: sqlite3.Connection, ts: int, model: str, *,
     `global:x` 和裸名 `x` 行，裸名行也会进入候选，`_pick_account_row()` 按耗时
     消歧时可能把账号填到裸名行上（跨 realm 误配）。
     """
-    for condition, args in _account_model_queries(model):
+    protocol = entry.get('protocol')
+    media = protocol in ('image', 'video')
+    if media:
+        scope, params = 'r.protocol = ?', (protocol,)
+        if protocol == 'image' and entry.get('status'):
+            # 同一秒的生图成功、失败可能耗时相同。视频结算会改变状态码，靠任务号认。
+            scope += ' AND r.status = ?'
+            params += (entry['status'],)
+        if protocol == 'video' and 'task_id' in entry:
+            # 视频提交、轮询、下载都会写流水，但同一视频只记一条请求。
+            # 没有同任务候选时也不能把多出来的流水分给旁边的视频。
+            scope += " AND COALESCE(r.task_id, '') = ?"
+            params += (entry['task_id'],)
+    else:
+        scope, params = "COALESCE(r.protocol, 'chat') NOT IN ('image', 'video')", ()
+    for condition, args in _account_model_queries(model, media=media):
         rows = conn.execute(
             'SELECT r.id, r.account, r.latency_ms, r.completion_tokens, ABS(r.ts - ?) AS distance '
             'FROM request_logs r '
             'WHERE COALESCE(r.account_expected, 1) = 1 '
-            f'  AND r.ts BETWEEN ? AND ? AND {condition} '
+            f'  AND r.ts BETWEEN ? AND ? AND {condition} AND {scope} '
             + ('  AND r.account IS NULL AND COALESCE(r.status, 0) <> 200 '
                if no_account else '')
             # 已由事件明确关联的行不再占新事件的候选；消费检查仍阻止重放。
@@ -2414,7 +2450,7 @@ def _account_candidates(conn: sqlite3.Connection, ts: int, model: str, *,
               '                  WHERE a.request_log_id = r.id) '
             # 并列候选可能超过 2 条（同一秒 3 条并发），取够再消歧。
             'ORDER BY distance, r.id LIMIT 8',
-            (ts, ts - _ACCOUNT_MATCH_WINDOW, ts + _ACCOUNT_MATCH_WINDOW, *args),
+            (ts, ts - _ACCOUNT_MATCH_WINDOW, ts + _ACCOUNT_MATCH_WINDOW, *args, *params),
         ).fetchall()
         if rows:
             return rows
@@ -2443,6 +2479,7 @@ def _lagging_row(conn: sqlite3.Connection, ts: int, model: str, tok: int,
             'FROM request_logs r '
             'WHERE COALESCE(r.account_expected, 1) = 1 AND r.account IS NULL '
             '  AND r.completion_tokens = ? '
+            "  AND COALESCE(r.protocol, 'chat') NOT IN ('image', 'video') "
             f'  AND r.ts BETWEEN ? AND ? AND {condition} '
             # 开始时刻（本端 = ts − latency）与上游对得上：token 数撞巧的别的请求过不了这一条
             '  AND r.ts - COALESCE(r.latency_ms, 0) / 1000.0 BETWEEN ? AND ? '
@@ -2470,7 +2507,7 @@ def attach_request_accounts(entries: Iterable[dict]) -> int:
 
     entries 形如 `[{'ts': 结束时刻(epoch 秒), 'model': 上游侧模型名,
     'account': '昵称(uid8)'}]`，另可带 `'total_ms'`（总耗时）与 `'tok'`
-    （completion tokens）。
+    （completion tokens）。媒体事件另带 protocol 和 status，视频带 task_id。
 
     匹配规则：**同模型 + 时间最接近 + 尚未回填 + 事件尚未消费**；上游行带
     token 数时先只在 completion_tokens 相等的行里挑（`_pick_account_row`），
@@ -2480,7 +2517,8 @@ def attach_request_accounts(entries: Iterable[dict]) -> int:
     事件消费与回填在同一事务里提交：重复 tail、重启和并发采集都不能把一条日志
     填给第二个请求。未匹配的事件不消费，下一轮仍可匹配稍晚写入的本地记录。
 
-    带域事件按映射后的名字精确匹配，无候选时再试裸名；无前缀事件兼看原请求名。
+    带域事件按映射后的名字精确匹配，无候选时再试裸名；无前缀聊天事件兼看原请求名。
+    生图与视频互不混用，也不与聊天混用；视频事件有任务号列时必须与任务号一致。
     """
     filled = 0
     for e in entries:
@@ -2507,7 +2545,7 @@ def attach_request_accounts(entries: Iterable[dict]) -> int:
                         continue
                     tok = e.get('tok')
                     tok = tok if isinstance(tok, int) and not isinstance(tok, bool) and tok > 0 else None
-                    row = _pick_account_row(_account_candidates(conn, ts, model),
+                    row = _pick_account_row(_account_candidates(conn, ts, model, e),
                                             e.get('total_ms'), tok)
                     # 窗口里没有 token 数相等的行：面板这边收尾晚了几秒的话，真正的
                     # 行在窗口之外。
@@ -2577,7 +2615,7 @@ def mark_no_account_requests(entries: Iterable[dict]) -> int:
                                     (event_id,)).fetchone():
                         conn.rollback()
                         continue
-                    rows = _account_candidates(conn, ts, model, no_account=True)
+                    rows = _account_candidates(conn, ts, model, e, no_account=True)
                     row = _pick_account_row(rows, e.get('total_ms'))
                     if row is None:
                         conn.rollback()

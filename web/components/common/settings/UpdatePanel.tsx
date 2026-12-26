@@ -210,37 +210,6 @@ export function UpdatePanel() {
     }).catch(() => setMirror(null));
   }, []);
 
-  const saveGh = useCallback(async (token: string) => {
-    setGhBusy(true);
-    try {
-      const r = await systemApi.saveGithubToken(token);
-      setGh({...r, source: r.configured ? 'panel' : ''});
-      setGhInput('');
-      notify.ok(token ? t('updatePanel.ghSaved') : t('updatePanel.ghCleared'));
-      await recheck();
-    } catch (e) {
-      notify.err(errText(e));
-    } finally {
-      setGhBusy(false);
-    }
-  }, [t]);
-
-  const saveMirror = useCallback(async (value: string) => {
-    setMirrorBusy(true);
-    try {
-      const r = await systemApi.saveGithubMirror(value);
-      setMirror(r);
-      setMirrorInput(r.stored);
-      notify.ok(value.trim() ? t('updatePanel.mirrorSaved') : t('updatePanel.mirrorCleared'));
-      // 换了取版本的路子，缓存里的结论就不作数了
-      await recheck();
-    } catch (e) {
-      notify.err(errText(e));
-    } finally {
-      setMirrorBusy(false);
-    }
-  }, [t]);
-
   /** 强制重新检测（绕过服务端 6 小时缓存） */
   const recheck = useCallback(async () => {
     setChecking(true);
@@ -265,7 +234,38 @@ export function UpdatePanel() {
     } finally {
       setChecking(false);
     }
-  }, []);
+  }, [t]);
+
+  const saveGh = useCallback(async (token: string) => {
+    setGhBusy(true);
+    try {
+      const r = await systemApi.saveGithubToken(token);
+      setGh({...r, source: r.configured ? 'panel' : ''});
+      setGhInput('');
+      notify.ok(token ? t('updatePanel.ghSaved') : t('updatePanel.ghCleared'));
+      await recheck();
+    } catch (e) {
+      notify.err(errText(e));
+    } finally {
+      setGhBusy(false);
+    }
+  }, [recheck, t]);
+
+  const saveMirror = useCallback(async (value: string) => {
+    setMirrorBusy(true);
+    try {
+      const r = await systemApi.saveGithubMirror(value);
+      setMirror(r);
+      setMirrorInput(r.stored);
+      notify.ok(value.trim() ? t('updatePanel.mirrorSaved') : t('updatePanel.mirrorCleared'));
+      // 换了取版本的路子，缓存里的结论就不作数了
+      await recheck();
+    } catch (e) {
+      notify.err(errText(e));
+    } finally {
+      setMirrorBusy(false);
+    }
+  }, [recheck, t]);
 
   useEffect(() => {
     load();
@@ -293,7 +293,7 @@ export function UpdatePanel() {
     }
   }, [status?.logs]);
 
-  const logs = status?.logs ?? [];
+  const logs = useMemo(() => status?.logs ?? [], [status?.logs]);
   const logText = useMemo(
     () => (logs.length ? logs.map((l) => l.text).join('\n') : status?.log_tail || ''),
     [logs, status?.log_tail],
@@ -726,9 +726,11 @@ export function UpdatePanel() {
           <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-500" />
           <div className="min-w-0 space-y-1 text-[11px] leading-4">
             <div className="font-medium">{t('updatePanel.checkFailed')}</div>
-            <div className="break-all text-muted-foreground">
-              {check.manager.error.slice(0, 200)}
-            </div>
+            {(isAdmin || /^HTTP [0-9]{3}$/.test(check.manager.error)) && (
+              <div className="break-all text-muted-foreground">
+                {check.manager.error.slice(0, 200)}
+              </div>
+            )}
             <div className="text-muted-foreground">
               {check.manager.stale
                 ? t('updatePanel.staleNote', {
