@@ -245,17 +245,8 @@ def _authorize(request: Request, model: str | None, *,
         # 「IP 访问日志」里**完全看不到**（只有 gateway 那条路记），两套协议
         # 的审计口径不一致。原因码复用 gateway 的归类，避免两处写法漂移。
         gateway._log_ip(ip, path, True, ua, gateway._key_reject_code(reason, model is None))
-<<<<<<< HEAD
-        response = _err(reason, status, getattr(reason, 'err_type', 'permission_error'))
-        if status == 429 and getattr(reason, 'retry_after', None):
-            response.headers['Retry-After'] = str(reason.retry_after)
-        return None, ip, response
-||||||| 9e6b087
-        return None, ip, _err(reason, status, getattr(reason, 'err_type', 'permission_error'))
-=======
         return None, ip, _err(reason, status, getattr(reason, 'err_type', 'permission_error'),
-                              retry_after=60 if status == 429 else None)
->>>>>>> 3b52a5f62a6c636463fe34cd2fc1c76ffe1b6569
+                              retry_after=getattr(reason, 'retry_after', 60) if status == 429 else None)
 
     rate = gateway._rate_limited(key, sec.get('global_rpm', 0))
     if rate.limited:

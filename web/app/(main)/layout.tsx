@@ -1,14 +1,8 @@
 'use client';
 
-<<<<<<< HEAD
 import {BEIJING_TIME_ZONE} from '@/lib/beijing-time';
 
-import {memo, useEffect} from 'react';
-||||||| 9e6b087
-import {memo, useEffect} from 'react';
-=======
 import {Fragment, memo, useEffect} from 'react';
->>>>>>> 3b52a5f62a6c636463fe34cd2fc1c76ffe1b6569
 import {useRouter} from 'next/navigation';
 import {ManagementBar} from '@/components/common/layout/ManagementBar';
 import {CommandPalette} from '@/components/common/layout/CommandPalette';

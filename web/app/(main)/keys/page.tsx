@@ -70,12 +70,8 @@ interface FormState {
   quotaCredit: string;
   /** 每日 token 限额：0 = 不限，按服务器本地日期每天 0 点恢复 */
   dailyQuota: string;
-<<<<<<< HEAD
   dailyQuotaCredit: string;
-||||||| 9e6b087
-=======
   rpmLimit: string;
->>>>>>> 3b52a5f62a6c636463fe34cd2fc1c76ffe1b6569
   /** 版本归属：'cn' | 'global' | ''（不限制，仅存量密钥） */
   realm: Realm | '';
   /** 绑定的上游（账号池分组）：null = 默认上游。见 server/upstreamsvc.py */
@@ -99,12 +95,8 @@ const emptyForm: FormState = {
   quota: '0',
   quotaCredit: '0',
   dailyQuota: '0',
-<<<<<<< HEAD
   dailyQuotaCredit: '0',
-||||||| 9e6b087
-=======
   rpmLimit: '0',
->>>>>>> 3b52a5f62a6c636463fe34cd2fc1c76ffe1b6569
   realm: 'cn',
   upstream_id: null,
   customToken: '',
@@ -274,12 +266,8 @@ export default function KeysPage() {
       quota: String(k.quota ?? 0),
       quotaCredit: String(k.quota_credit ?? 0),
       dailyQuota: String(k.daily_quota ?? 0),
-<<<<<<< HEAD
       dailyQuotaCredit: String(k.daily_quota_credit ?? 0),
-||||||| 9e6b087
-=======
       rpmLimit: String(k.rpm_limit ?? 0),
->>>>>>> 3b52a5f62a6c636463fe34cd2fc1c76ffe1b6569
       realm: k.realm || '',
       upstream_id: k.upstream_id ?? null,
       // 编辑时不可自定义（换 token 等于换一把密钥，已有客户端会立刻失效）
@@ -311,13 +299,9 @@ export default function KeysPage() {
         quota: Number(form.quota) || 0,
         quota_credit: Number(form.quotaCredit) || 0,
         daily_quota: Math.max(0, Math.floor(Number(form.dailyQuota) || 0)),
-<<<<<<< HEAD
         daily_quota_credit: Number(form.dailyQuotaCredit) || 0,
-||||||| 9e6b087
-=======
         // 未改动时不回写，避免覆盖另一位管理员刚调整的限流。
         ...(!editing || rpmLimit !== editing.rpm_limit ? {rpm_limit: rpmLimit} : {}),
->>>>>>> 3b52a5f62a6c636463fe34cd2fc1c76ffe1b6569
         // '' 是有意义的取值（不限制版本），必须照传——后端以它区分
         // 「存量密钥，两版都能调」与「限定了某一版」
         //
@@ -1015,14 +999,11 @@ export default function KeysPage() {
                   </p>
                 </div>
               </div>
-<<<<<<< HEAD
               <DailyCreditEditor
                 editing={editing}
                 value={form.dailyQuotaCredit}
                 onChange={(dailyQuotaCredit) => setForm({...form, dailyQuotaCredit})}
               />
-||||||| 9e6b087
-=======
               <RpmField
                 label={t('keys.rpmLimit')}
                 hint={t('keys.rpmLimitHint')}
@@ -1030,7 +1011,6 @@ export default function KeysPage() {
                 onChange={(rpmLimit) => setForm({...form, rpmLimit})}
                 disabled={busy}
               />
->>>>>>> 3b52a5f62a6c636463fe34cd2fc1c76ffe1b6569
               <div className="space-y-1.5">
                 <Label className="text-[11px] text-muted-foreground">{t('keys.ipWhitelist')}</Label>
                 <Textarea

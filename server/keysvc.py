@@ -9,15 +9,9 @@ import secrets
 import sqlite3
 import time
 
-<<<<<<< HEAD
-from . import db
+from . import config, db
 from .custom import credit_ledger, daily_credit
 from .custom.daily_credit import daily_credit_period, daily_credit_used  # public compatibility
-||||||| 9e6b087
-from . import db
-=======
-from . import config, db
->>>>>>> 3b52a5f62a6c636463fe34cd2fc1c76ffe1b6569
 from .iputil import ip_matches
 
 TOKEN_PREFIX = 'wbk_'
@@ -354,12 +348,8 @@ def create_key(
     daily_quota: int = 0,
     custom_token: str | None = None,
     *,
-<<<<<<< HEAD
     daily_quota_credit: float = 0,
-||||||| 9e6b087
-=======
     rpm_limit: int = 0,
->>>>>>> 3b52a5f62a6c636463fe34cd2fc1c76ffe1b6569
     _conn: sqlite3.Connection | None = None,
 ) -> dict:
     """创建一个密钥。返回含**明文 token** 的字典。
@@ -385,16 +375,8 @@ def create_key(
         else TOKEN_PREFIX + secrets.token_urlsafe(32)
     sql = ('INSERT INTO api_keys(name, key_hash, key_plain, prefix, enabled, expires_at, '
            'max_ips, ip_allowlist, models, realm, quota, used_tokens, quota_credit, '
-<<<<<<< HEAD
-           'used_credit, created_at, upstream_id, daily_quota, daily_quota_credit) '
-           'VALUES(?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)')
-||||||| 9e6b087
-           'used_credit, created_at, upstream_id, daily_quota) '
-           'VALUES(?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?)')
-=======
-           'used_credit, created_at, upstream_id, daily_quota, rpm_limit) '
-           'VALUES(?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?)')
->>>>>>> 3b52a5f62a6c636463fe34cd2fc1c76ffe1b6569
+           'used_credit, created_at, upstream_id, daily_quota, daily_quota_credit, rpm_limit) '
+           'VALUES(?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, 0, ?, 0, ?, ?, ?, ?, ?)')
     args = (
         name,
         _hash(token),
@@ -410,12 +392,8 @@ def create_key(
         int(time.time()),
         _norm_upstream_id(upstream_id),
         _norm_daily_quota(daily_quota),
-<<<<<<< HEAD
         daily_credit.normalize(daily_quota_credit),
-||||||| 9e6b087
-=======
         config.normalize_rpm(rpm_limit),
->>>>>>> 3b52a5f62a6c636463fe34cd2fc1c76ffe1b6569
     )
     if _conn is not None:
         try:
@@ -489,14 +467,10 @@ def update_key(key_id: int, patch: dict) -> dict | None:
         fields['quota_credit'] = _norm_credit_quota(patch['quota_credit'])
     if 'daily_quota' in patch:
         fields['daily_quota'] = _norm_daily_quota(patch['daily_quota'])
-<<<<<<< HEAD
     if 'daily_quota_credit' in patch:
         fields['daily_quota_credit'] = daily_credit.normalize(patch['daily_quota_credit'])
-||||||| 9e6b087
-=======
     if 'rpm_limit' in patch:
         fields['rpm_limit'] = config.normalize_rpm(patch['rpm_limit'])
->>>>>>> 3b52a5f62a6c636463fe34cd2fc1c76ffe1b6569
     if 'upstream_id' in patch:
         # 显式传 null / 0 是**允许**的：管理员可以把密钥改回「默认上游」。
         # 与 realm 同口径，不能用真值判断（否则改不回默认上游）。

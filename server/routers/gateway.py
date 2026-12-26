@@ -20,14 +20,8 @@ from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, upstreamsvc
-<<<<<<< HEAD
-from ..services import grouppool, modelcatalog, modelmap, proxyroutes, tap as tap_svc, upstreamtimeout
-from ..custom import daily_credit, large_payload
-||||||| 9e6b087
-from ..services import grouppool, modelcatalog, modelmap, proxyroutes, tap as tap_svc, upstreamtimeout
-=======
 from ..services import grouppool, imagebudget, modelcatalog, modelmap, tap as tap_svc, tencent, upstreamtimeout
->>>>>>> 3b52a5f62a6c636463fe34cd2fc1c76ffe1b6569
+from ..custom import daily_credit, large_payload
 from ..config import _env_int
 from ..routers.security import get_config as get_security_config
 
