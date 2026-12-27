@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import time
+import urllib.error
 import urllib.request
 
 UPSTREAM = 'ithtelab/workbuddy-manager'
@@ -33,11 +35,43 @@ def version(tag):
     return tuple(map(int, match.groups()))
 
 
+def latest_release():
+    token = os.environ.get('GH_TOKEN')
+    require(token, 'Missing Actions token for the upstream release check')
+    request = urllib.request.Request(f'https://api.github.com/repos/{UPSTREAM}/releases/latest')
+    request.add_unredirected_header('Authorization', f'Bearer {token}')
+    for attempt in range(3):
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as error:
+            if error.code not in (403, 429):
+                raise
+            retry_after = error.headers.get('Retry-After')
+            exhausted = error.headers.get('X-RateLimit-Remaining') == '0'
+            if error.code == 403 and not (retry_after or exhausted or b'rate limit' in error.read(1024).lower()):
+                raise
+            reset_at = error.headers.get('X-RateLimit-Reset') if exhausted else None
+            wait = max(1, int(retry_after or 0))
+            if reset_at:
+                wait = max(wait, int(reset_at) - int(time.time()) + 1)
+            elif not retry_after:
+                wait = 60 * 2 ** attempt
+            # Leave time for the merge within the ten-minute prepare job.
+            require(attempt < 2 and wait <= 180,
+                    'GitHub API rate limit persists. Retry on the next scheduled run.')
+            print(f'::warning::Upstream release lookup rate limited. Retrying in {wait}s.', flush=True)
+            time.sleep(wait)
+
+
 def plan():
     base = git('rev-parse', 'HEAD')
     require(base == git('rev-parse', 'origin/main'), 'Outdated workflow revision')
-    with urllib.request.urlopen(f'https://api.github.com/repos/{UPSTREAM}/releases/latest', timeout=30) as res:
-        rel = json.load(res)
+    if os.getenv('VERIFY_ONLY') == 'true':
+        print('Checking current main without preparing a release')
+        output(candidate=base)
+        return
+    rel = latest_release()
     tag = rel['tag_name']
     target = version(tag)
     require(not rel['draft'] and not rel['prerelease'], 'Not a stable release')
@@ -55,11 +89,9 @@ def plan():
     contained = subprocess.run(['git', 'merge-base', '--is-ancestor', upstream, base]).returncode == 0
     if target == previous[:3]:
         require(contained, 'Upstream tag changed after publication')
-        if os.getenv('REBUILD') != 'true':
-            print('Already published', tag)
-            return
-    rev = previous[-1] + 1 if previous[:3] == target else 1
-    release = f'{tag}.{rev}'
+        print('Already published', tag)
+        return
+    release = f'{tag}.1'
     key = f'{tag}-{base[:12]}-{upstream[:12]}'
     candidate = base
     scratch = ''
