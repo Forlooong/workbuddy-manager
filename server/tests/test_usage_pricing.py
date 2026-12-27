@@ -177,9 +177,10 @@ class UsagePricingTest(UsageDatabaseTestCase):
 
         with ThreadPoolExecutor(max_workers=1) as pool:
             sampled = []
-            self.touch.side_effect = lambda *_: sampled.append(pool.submit(can_sample).result(timeout=5))
+            self.touch.side_effect = lambda *_, ts: sampled.append(pool.submit(can_sample).result(timeout=5))
             self._record()
         self.assertEqual(sampled, [False])
+        self.assertEqual(self.touch.call_args.kwargs['ts'], PEAK)
         db.rebuild_usage_from_logs()
         self._check(FLASH, 2.0)
 
