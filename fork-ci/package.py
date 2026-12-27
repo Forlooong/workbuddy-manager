@@ -8,6 +8,7 @@ import subprocess
 import tarfile
 import tempfile
 
+from go_overlay import prepare_go, verify_go_archive
 from plan import require, version
 
 ROOT = Path.cwd()
@@ -35,7 +36,7 @@ def package(work):
     dest.mkdir()
     for part in ('upstream', 'docs'):
         shutil.copytree(original / part, dest / part)
-    require((dest / 'upstream/.upstream-id').read_text().strip(), 'Missing upstream identifier')
+    go_id = prepare_go(dest / 'upstream')
     # Read the committed tree, never package a test database or generated credentials.
     paths = ['server', 'deploy', 'CHANGELOG.md', 'LICENSE', 'README.md', 'README.en.md',
              '.env.example', 'Dockerfile', 'docker-compose.yml', 'docker-compose.full.yml']
@@ -72,6 +73,7 @@ def package(work):
     with tarfile.open(archive) as tar:
         require(tar.extractfile(dest.name + '/.version').read().decode().strip() == release,
                 'Version failed round trip')
+        verify_go_archive(tar, dest.name, go_id)
     with archive.open('rb') as file:
         digest = hashlib.file_digest(file, 'sha256').hexdigest()
     (out / 'SHA256SUMS').write_text(f'{digest}  {archive.name}\n')

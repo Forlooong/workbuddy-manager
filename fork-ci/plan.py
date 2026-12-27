@@ -35,10 +35,10 @@ def version(tag):
     return tuple(map(int, match.groups()))
 
 
-def latest_release():
+def official_release(ref):
     token = os.environ.get('GH_TOKEN')
     require(token, 'Missing Actions token for the upstream release check')
-    request = urllib.request.Request(f'https://api.github.com/repos/{UPSTREAM}/releases/latest')
+    request = urllib.request.Request(f'https://api.github.com/repos/{UPSTREAM}/releases/{ref}')
     request.add_unredirected_header('Authorization', f'Bearer {token}')
     for attempt in range(3):
         try:
@@ -67,17 +67,27 @@ def latest_release():
 def plan():
     base = git('rev-parse', 'HEAD')
     require(base == git('rev-parse', 'origin/main'), 'Outdated workflow revision')
-    if os.getenv('VERIFY_ONLY') == 'true':
-        print('Checking current main without preparing a release')
-        output(candidate=base)
-        return
-    rel = latest_release()
+    verify = os.getenv('VERIFY_ONLY') == 'true'
+    # Exercise the same pack step in read-only rehearsals. Match main, even
+    # when a newer official release has not yet merged into this fork.
+    if verify:
+        versions = [ref for ref in git('tag', '--merged', 'HEAD', '--list', 'v*').splitlines()
+                    if re.fullmatch(VERSION + r'\.\d+', ref)]
+        require(versions, 'No stable fork base for verification')
+        current = max(versions, key=lambda v: tuple(map(int, v[1:].split('.'))))
+        stable, revision = current.rsplit('.', 1)
+    rel = official_release('tags/' + stable if verify else 'latest')
     tag = rel['tag_name']
     target = version(tag)
     require(not rel['draft'] and not rel['prerelease'], 'Not a stable release')
     pkg, = [a for a in rel['assets'] if a['name'] == f'workbuddy-manager-{tag}.tar.gz']
     digest = pkg['digest']
     require(re.fullmatch(r'sha256:[a-f0-9]{64}', digest), 'Missing official package digest')
+    if verify:
+        require(tag == stable, 'Wrong upstream version for verification')
+        print('Testing current main including Go packaging, without publishing')
+        output(candidate=base, upstream=tag, release=f'{tag}.{int(revision) + 1}', digest=digest[7:])
+        return
     git('fetch', '--no-tags', f'https://github.com/{UPSTREAM}.git', 'refs/tags/' + tag)
     upstream = git('rev-parse', 'FETCH_HEAD^{commit}')
     versions = []

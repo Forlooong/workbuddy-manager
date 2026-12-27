@@ -1,0 +1,279 @@
+diff --git a/internal/pool/gateway401.go b/internal/pool/gateway401.go
+new file mode 100644
+--- /dev/null
++++ b/internal/pool/gateway401.go
+@@ -0,0 +1,32 @@
++package pool
++
++import "time"
++
++const gateway401Reason = "APISIX 401 authorization required"
++
++// PauseGateway401 uses the existing persisted cooldown. No refresh or background
++// probe is scheduled. A successful chat resets the existing soft streak.
++func (p *Pool) PauseGateway401(uid string, retryAfter time.Duration) time.Duration {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	const initial = time.Minute
++	e := p.byUID[uid]
++	if e == nil || e.disabled || e.manualDisabled {
++		return initial
++	}
++	now := time.Now()
++	if now.Before(e.until) {
++		return e.until.Sub(now)
++	}
++	// Back off on repeated denials, bounded at 15 minutes unless the server
++	// explicitly requires a longer wait. Do not affect the revocation counter.
++	delay := min(initial<<min(max(e.softStreak, 0), 4), 15*time.Minute)
++	delay = max(delay, retryAfter)
++	e.until = now.Add(delay)
++	e.coolKind = CoolSoft
++	e.reason = gateway401Reason
++	e.softStreak++
++	e.pruneExpiredModelCooldowns(now)
++	p.dirty.Store(true)
++	return delay
++}
+diff --git a/internal/pool/gateway401_test.go b/internal/pool/gateway401_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/pool/gateway401_test.go
+@@ -0,0 +1,66 @@
++package pool
++
++import (
++	"path/filepath"
++	"testing"
++	"time"
++	"workbuddy2api/internal/auth"
++)
++
++func TestGateway401BackoffAndRecovery(t *testing.T) {
++	p := New("")
++	defer p.Close()
++	p.Add(&auth.Auth{UID: "one"})
++	p.NoteAuthFailure("one", "earlier failure")
++	for _, minutes := range []int{1, 2, 4, 8, 15, 15} {
++		if got := p.PauseGateway401("one", 0); got != time.Duration(minutes)*time.Minute {
++			t.Fatalf("unexpected delay %v", got)
++		}
++		st, _ := p.Status("one")
++		if !st.Cooling || st.Disabled || st.Reason != gateway401Reason || p.Pick("m") != nil || p.PickByUIDForModel("one", "m") != nil {
++			t.Fatal("cooldown bypassed")
++		}
++		if misses, _ := p.sessionDeadFailsOf("one"); misses != 1 {
++			t.Fatal("auth failure count changed")
++		}
++		p.mu.Lock()
++		p.byUID["one"].until = time.Now().Add(-time.Second)
++		p.mu.Unlock()
++	}
++	if p.Pick("m") == nil {
++		t.Fatal("expired cooldown did not recover")
++	}
++	p.NoteSuccess("one")
++	if p.PauseGateway401("one", 2*time.Minute) != 2*time.Minute {
++		t.Fatal("success must reset backoff, obey retry-after")
++	}
++}
++
++func TestGateway401PersistAndBoundaries(t *testing.T) {
++	fp := filepath.Join(t.TempDir(), "state.json")
++	p := New(fp)
++	p.Add(&auth.Auth{UID: "one"})
++	p.PauseGateway401("one", time.Minute)
++	p.Flush()
++	p.Close()
++	q := New(fp)
++	defer q.Close()
++	q.Add(&auth.Auth{UID: "one"})
++	if q.Pick("m") != nil {
++		t.Fatal("early retry after restart")
++	}
++	q.Add(&auth.Auth{UID: "other"})
++	if a := q.Pick("m"); a == nil || a.UID != "other" {
++		t.Fatal("healthy account not available")
++	}
++	q.SetManualDisabled("other", true, "manual")
++	q.PauseGateway401("other", 0)
++	if s, _ := q.Status("other"); !s.ManualDisabled || s.Cooling {
++		t.Fatal("manual state changed")
++	}
++	q.Disable("one", "12153 session dead")
++	q.PauseGateway401("one", 0)
++	if s, _ := q.Status("one"); !s.Disabled || s.DisabledReason != "12153 session dead" {
++		t.Fatal("explicit disable lost")
++	}
++}
+diff --git a/internal/pool/pick.go b/internal/pool/pick.go
+--- a/internal/pool/pick.go
++++ b/internal/pool/pick.go
+@@ -257,6 +257,10 @@
+ 		}
+ 		if e.disabled || e.manualDisabled || e.refreshRiskActive(now) {
+ 			continue // 禁用/手动停用的账号永不参与兜底
++		}
++		// A gateway 401 pause must also apply when every account is cooling.
++		if e.reason == gateway401Reason && now.Before(e.until) {
++			continue
+ 		}
+ 		if e.coolKind == CoolHard && !e.until.IsZero() && now.Before(e.until) {
+ 			continue // 余额耗尽号（处于有效 hard 冷却期）不参与兜底：等签到恢复，调了必 402
+diff --git a/internal/server/gateway401.go b/internal/server/gateway401.go
+new file mode 100644
+--- /dev/null
++++ b/internal/server/gateway401.go
+@@ -0,0 +1,23 @@
++package server
++
++import "strings"
++
++// Match only the generic APISIX error document, never an API business error.
++func isGateway401Page(body string) bool {
++	if len(body) > 4096 {
++		return false
++	}
++	page := strings.ToLower(strings.TrimSpace(body))
++	if !(strings.HasPrefix(page, "<html>") || strings.HasPrefix(page, "<!doctype html>")) ||
++		!strings.Contains(page, "<title>401 authorization required</title>") ||
++		!strings.Contains(page, "<h1>401 authorization required</h1>") ||
++		!strings.Contains(page, "apisix") {
++		return false
++	}
++	for _, signal := range []string{"12153", "invalid", "token", "revok", "expired", "session", "banned", "disabled", "suspend", "forbidden", "captcha", "denied", "blocked", "challenge", "account", "{", "封禁", "过期", "失效", "风控"} {
++		if strings.Contains(page, signal) {
++			return false
++		}
++	}
++	return true
++}
+diff --git a/internal/server/gateway401_test.go b/internal/server/gateway401_test.go
+new file mode 100644
+--- /dev/null
++++ b/internal/server/gateway401_test.go
+@@ -0,0 +1,102 @@
++package server
++
++import (
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"time"
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/pool"
++)
++
++const gatewayHTML = "<html>\r\n<head><title>401 Authorization Required</title></head>\r\n<body><center><h1>401 Authorization Required</h1></center><hr><center>APISIX</center></body></html>"
++
++func TestGateway401Pool(t *testing.T) {
++	old := rotateBackoffBase
++	rotateBackoffBase = 0
++	defer func() { rotateBackoffBase = old }()
++	p := testPoolWith()
++	defer p.Close()
++	for _, uid := range []string{"A", "B", "C", "D", "E"} {
++		p.Add(&auth.Auth{UID: uid, AccessToken: "fake-" + uid, ExpiresAt: 9999999999})
++		p.SetCredits(uid, 1000)
++	}
++	calls := 0
++	ok := false
++	up := newFakeUpstream(t, func(_ string) (int, string, bool) {
++		calls++
++		if ok {
++			return 200, sseOK, true
++		}
++		return 401, gatewayHTML, false
++	})
++	h := NewHandler(Config{Pool: p, Upstream: up})
++	send := func() *httptest.ResponseRecorder {
++		rec := httptest.NewRecorder()
++		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader("{\"model\":\"glm-5.2\",\"messages\":[],\"stream\":true}")))
++		return rec
++	}
++	first := send()
++	firstCalls := calls
++	for i := 1; i < 15; i++ {
++		if rec := send(); rec.Code != 503 {
++			t.Errorf("unexpected status %d", rec.Code)
++		}
++	}
++	disabled, cooling, held := 0, 0, 0
++	for _, s := range p.List() {
++		if s.Disabled {
++			disabled++
++		}
++		if s.Cooling {
++			cooling++
++		}
++		held += s.InFlight
++	}
++	t.Logf("first=%d total=%d disabled=%d cooling=%d inflight=%d", firstCalls, calls, disabled, cooling, held)
++	if firstCalls != 1 || calls != 5 || disabled != 0 || cooling != 5 || held != 0 || first.Code != 503 || first.Header().Get("Retry-After") == "" || !strings.Contains(first.Body.String(), "upstream_gateway_unauthorized") {
++		t.Fatal("generic gateway 401 spread or persisted")
++	}
++	ok = true
++	p.Cooldown("A", pool.CoolSoft, -time.Second, "test elapsed")
++	if rec := send(); rec.Code != 200 || calls != 6 {
++		t.Fatal("normal service did not resume after expiry")
++	}
++	st, _ := p.Status("A")
++	if st.Disabled || st.Cooling || st.SoftStreak != 0 {
++		t.Fatal("success must clear backoff")
++	}
++}
++
++func TestGateway401Boundaries(t *testing.T) {
++	old := rotateBackoffBase
++	rotateBackoffBase = 0
++	defer func() { rotateBackoffBase = old }()
++	for _, body := range []string{"{\"code\":9999,\"msg\":\"bad token\"}", "", "<html><body>401 Authorization Required</body></html>", gatewayHTML + " invalid_token revoked"} {
++		up := newFakeUpstream(t, func(_ string) (int, string, bool) { return 401, body, false })
++		p := testPoolWith(&auth.Auth{UID: "X", AccessToken: "fake", ExpiresAt: 9999999999})
++		h := NewHandler(Config{Pool: p, Upstream: up})
++		for i := 0; i < 3; i++ {
++			rec := httptest.NewRecorder()
++			h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader("{\"model\":\"glm-5.2\",\"messages\":[]}")))
++		}
++		st, _ := p.Status("X")
++		if !st.Disabled {
++			t.Errorf("normal authentication rejection policy lost for fixture length %d", len(body))
++		}
++		p.Close()
++	}
++}
++
++func TestGateway401ObservedPrefix(t *testing.T) {
++	// The upstream log truncates the provider document at 200 bytes.
++	prefix := "<html>\r\n<head><title>401 Authorization Required</title></head>\r\n<body>\r\n<center><h1>401 Authorization Required</h1></center>\r\n<hr><center>openresty</center>\r\n<p><em>Powered by <a href=\"https://apisix"
++	if !isGateway401Page(prefix) || !isGateway401Page(prefix+".example/\">APISIX</a></em></p></body></html>\n<!-- padding -->") {
++		t.Fatal("APISIX response must not depend on the footer")
++	}
++	for _, signal := range []string{"12153", "invalid_grant", "expired", "revoked", "access denied", "account disabled", "token", "captcha", "blocked", "session", "封禁", "风控"} {
++		if isGateway401Page(prefix + signal + "</html>") {
++			t.Errorf("ignored explicit marker %s", signal)
++		}
++	}
++}
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -960,6 +960,18 @@
+ 			} else {
+ 				kind = upstream.Classify(status, string(respBody))
+ 				uerr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
++			}
++			// A generic APISIX denial does not establish credential revocation.
++			// Fail this request closed without replaying it on another account.
++			if kind == upstream.ErrAuthRejected && status == http.StatusUnauthorized && isGateway401Page(string(respBody)) {
++				wait := h.cfg.Pool.PauseGateway401(acct.UID, uerr.RetryAfter)
++				fail(acct.UID)
++				st.status = http.StatusServiceUnavailable
++				w.Header().Set("Retry-After", fmt.Sprint((wait+time.Second-1)/time.Second))
++				writeOpenAIErrorHint(w, st.status, "upstream_gateway_unauthorized",
++					"Upstream gateway returned HTTP 401. Request stopped.",
++					"Account temporarily paused. If this persists, verify authorization in the provider console.")
++				return
+ 			}
+ 			// 渠道校验是本次请求被拒，不能据此给整个账号写冷却。先做一次
+ 			// 请求级抢救（system 文本搬进首条 user），仍被拦就透传原始拒绝并
