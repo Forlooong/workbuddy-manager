@@ -1,1 +1,3 @@
-*.patch text eol=lf whitespace=-space-before-tab
+# A unified diff uses a space for empty context lines. git apply --whitespace=error
+# still rejects whitespace errors in the actual Go additions.
+*.patch text eol=lf whitespace=-space-before-tab,-blank-at-eol

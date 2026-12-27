@@ -15,9 +15,12 @@ sys.path.insert(0, str(HERE.parent))
 from dev.pack_upstream_src import _iter_files
 
 REQUIRED = {
-    'pool': ('TestGateway401BackoffAndRecovery', 'TestGateway401PersistAndBoundaries'),
+    'pool': ('TestGateway401BackoffAndRecovery', 'TestGateway401PersistAndBoundaries',
+             'TestGateway401Window', 'TestGateway401ConcurrentRestart'),
     'server': ('TestGateway401Pool', 'TestGateway401Boundaries', 'TestGateway401ObservedPrefix',
+               'TestGateway401Sanitized', 'TestGateway401InFlight', 'TestGateway401SingleRecovery',
                'TestChatSessionDeadDisables'),
+    'upstream': ('TestGateway401Classification',),
 }
 
 

@@ -1,8 +1,21 @@
+diff --git a/internal/pool/entry.go b/internal/pool/entry.go
+index fd04bc2..d2498e5 100644
+--- a/internal/pool/entry.go
++++ b/internal/pool/entry.go
+@@ -562,6 +562,7 @@ func (mc modelCooldown) effectiveUntil(now time.Time) time.Time {
+ 
+ // stateFile 持久化格式。
+ type stateFile struct {
++	GatewayUntil int64 `json:"gateway401_until,omitempty"`
+ 	Accounts map[string]stateAccount `json:"accounts"`
+ }
+ 
 diff --git a/internal/pool/gateway401.go b/internal/pool/gateway401.go
 new file mode 100644
+index 0000000..58ddc28
 --- /dev/null
 +++ b/internal/pool/gateway401.go
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,33 @@
 +package pool
 +
 +import "time"
@@ -12,15 +25,16 @@ new file mode 100644
 +// PauseGateway401 uses the existing persisted cooldown. No refresh or background
 +// probe is scheduled. A successful chat resets the existing soft streak.
 +func (p *Pool) PauseGateway401(uid string, retryAfter time.Duration) time.Duration {
-+	p.mu.Lock()
-+	defer p.mu.Unlock()
++	return p.recordGateway401(uid, retryAfter, true)
++}
++
++func (p *Pool) pauseGatewayLocked(e *entry, now time.Time, retryAfter time.Duration) time.Duration {
 +	const initial = time.Minute
-+	e := p.byUID[uid]
-+	if e == nil || e.disabled || e.manualDisabled {
-+		return initial
-+	}
-+	now := time.Now()
 +	if now.Before(e.until) {
++		if e.reason == gateway401Reason && retryAfter > e.until.Sub(now) {
++			e.until = now.Add(retryAfter)
++			p.dirty.Store(true)
++		}
 +		return e.until.Sub(now)
 +	}
 +	// Back off on repeated denials, bounded at 15 minutes unless the server
@@ -35,8 +49,175 @@ new file mode 100644
 +	p.dirty.Store(true)
 +	return delay
 +}
+diff --git a/internal/pool/gateway401_guard.go b/internal/pool/gateway401_guard.go
+new file mode 100644
+index 0000000..8208927
+--- /dev/null
++++ b/internal/pool/gateway401_guard.go
+@@ -0,0 +1,88 @@
++package pool
++
++import (
++	"log"
++	"time"
++)
++
++// Only a single pending UID is needed for a two-account threshold. Never
++// serialize that identity. Persist an active deadline with the pool snapshot.
++type gatewayGuard struct {
++	uid        string
++	observed   time.Time
++	retryUntil time.Time
++	until      time.Time
++}
++
++func (g *gatewayGuard) observe(uid string, now time.Time, retryAfter time.Duration) bool {
++	if now.Before(g.until) {
++		if retryAfter > g.until.Sub(now) {
++			g.until = now.Add(retryAfter)
++		}
++		return false
++	}
++	if g.uid == "" || now.Before(g.observed) || now.Sub(g.observed) > time.Minute {
++		*g = gatewayGuard{uid: uid, observed: now, retryUntil: now.Add(retryAfter)}
++		return false
++	}
++	if g.uid == uid {
++		g.observed = now
++		if t := now.Add(retryAfter); t.After(g.retryUntil) {
++			g.retryUntil = t
++		}
++		return false
++	}
++	deadline := now.Add(max(5*time.Minute, retryAfter))
++	if g.retryUntil.After(deadline) {
++		deadline = g.retryUntil
++	}
++	*g = gatewayGuard{until: deadline}
++	return true
++}
++
++// Gateway401Wait gates only new inference, never management or existing streams.
++func (p *Pool) Gateway401Wait() time.Duration {
++	p.mu.RLock()
++	defer p.mu.RUnlock()
++	return max(time.Duration(0), time.Until(p.gateway.until))
++}
++
++func (p *Pool) restoreGateway(unix int64) {
++	p.gateway = gatewayGuard{}
++	if unix > time.Now().Unix() {
++		p.gateway.until = time.Unix(unix, 0)
++	}
++}
++
++func (p *Pool) recordGateway401(uid string, retry time.Duration, aggregate bool) time.Duration {
++	p.mu.Lock()
++	now := time.Now()
++	entry := p.byUID[uid]
++	if entry == nil || uid == "" || entry.disabled || entry.manualDisabled {
++		p.mu.Unlock()
++		return max(time.Minute, retry)
++	}
++	delay := p.pauseGatewayLocked(entry, now, retry)
++	opened := false
++	prior := p.gateway.until
++	if aggregate {
++		opened = p.gateway.observe(uid, now, retry)
++	}
++	remaining := p.gateway.until.Sub(now)
++	changed := p.gateway.until.After(prior)
++	if changed {
++		p.dirty.Store(true)
++	}
++	p.mu.Unlock()
++	if opened {
++		log.Printf("WARN: [gateway401] event=pool_paused accounts=2 window_seconds=60 retry_seconds=%d", int64(remaining.Seconds()))
++	}
++	if changed {
++		p.Flush()
++	}
++	return max(delay, remaining)
++}
++
++func (p *Pool) PauseExpired401(uid string, retry time.Duration) time.Duration {
++	return p.recordGateway401(uid, retry, false)
++}
+diff --git a/internal/pool/gateway401_guard_test.go b/internal/pool/gateway401_guard_test.go
+new file mode 100644
+index 0000000..0debfea
+--- /dev/null
++++ b/internal/pool/gateway401_guard_test.go
+@@ -0,0 +1,66 @@
++package pool
++
++import (
++	"path/filepath"
++	"sync"
++	"testing"
++	"time"
++	"workbuddy2api/internal/auth"
++)
++
++func TestGateway401Window(t *testing.T) {
++	var g gatewayGuard
++	now := time.Now()
++	if g.observe("alpha", now, 0) || g.observe("alpha", now.Add(time.Second), 0) ||
++		g.observe("bravo", now.Add(62*time.Second), 10*time.Minute) || !g.until.IsZero() {
++		t.Fatal("false positive")
++	}
++	if !g.observe("charlie", now.Add(122*time.Second), 0) || g.until != now.Add(662*time.Second) {
++		t.Fatal("boundary or longest retry lost")
++	}
++	until := g.until
++	if g.observe("inflight", now.Add(123*time.Second), 0) || g.until != until {
++		t.Fatal("a late reply extended the pause")
++	}
++	if g.observe("alpha", until, 0) || !g.until.IsZero() {
++		t.Fatal("expired window did not reset")
++	}
++	if !g.observe("bravo", until.Add(time.Second), 0) || g.until != until.Add(301*time.Second) {
++		t.Fatal("second incident")
++	}
++}
++
++func TestGateway401ConcurrentRestart(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "pool.json")
++	p := New(path)
++	for _, uid := range []string{"one", "two", "unused"} {
++		p.Add(&auth.Auth{UID: uid})
++	}
++	p.PauseExpired401("unused", 0)
++	p.PauseGateway401("one", 0)
++	if p.Gateway401Wait() != 0 {
++		t.Fatal("expiry counted as APISIX")
++	}
++	var wg sync.WaitGroup
++	for i := 0; i < 24; i++ {
++		wg.Add(1)
++		go func() { defer wg.Done(); p.PauseGateway401("two", 0); _ = p.Gateway401Wait() }()
++	}
++	wg.Wait()
++	wait := p.Gateway401Wait()
++	if wait < 299*time.Second || wait > 300*time.Second {
++		t.Fatal(wait)
++	}
++	p.Close()
++	q := New(path)
++	defer q.Close()
++	if q.Gateway401Wait() < 298*time.Second {
++		t.Fatal("restart cleared pause")
++	}
++	q.mu.Lock()
++	q.gateway.until = time.Now().Add(-time.Second)
++	q.mu.Unlock()
++	if q.Gateway401Wait() != 0 {
++		t.Fatal("expired pause still active")
++	}
++}
 diff --git a/internal/pool/gateway401_test.go b/internal/pool/gateway401_test.go
 new file mode 100644
+index 0000000..51810ca
 --- /dev/null
 +++ b/internal/pool/gateway401_test.go
 @@ -0,0 +1,66 @@
@@ -106,62 +287,282 @@ new file mode 100644
 +		t.Fatal("explicit disable lost")
 +	}
 +}
+diff --git a/internal/pool/persist.go b/internal/pool/persist.go
+index 876df6d..d7ecc09 100644
+--- a/internal/pool/persist.go
++++ b/internal/pool/persist.go
+@@ -140,6 +140,7 @@ func (p *Pool) load() {
+ 	if json.Unmarshal(raw, &sf) != nil {
+ 		return
+ 	}
++	p.restoreGateway(sf.GatewayUntil)
+ 	p.applyAccountsLocked(sf.Accounts)
+ }
+ 
+@@ -262,6 +263,7 @@ func (p *Pool) adoptSnapshot(s snapshot) {
+ 
+ func (p *Pool) applySnapshotLocked(s snapshot) {
+ 	p.byUID = map[string]*entry{}
++	p.restoreGateway(s.GatewayUntil)
+ 	p.applyAccountsLocked(s.Accounts)
+ }
+ 
+@@ -357,6 +359,9 @@ func cooledReasonLocked(e *entry, now time.Time) (coolKind CoolKind, reason stri
+ func (p *Pool) stateOverviewLocked() stateFile {
+ 	now := time.Now()
+ 	sf := stateFile{Accounts: map[string]stateAccount{}}
++	if p.gateway.until.After(now) {
++		sf.GatewayUntil = p.gateway.until.Add(time.Second - time.Nanosecond).Unix()
++	}
+ 	for uid, e := range p.byUID {
+ 		// 模型级冷却落盘（复用既有落盘循环，不新增遍历）。只写 Until 在未来的条目，
+ 		// 与恢复时过期过滤同口径——落盘即清理，避免 state.json 残留已过期条目。
 diff --git a/internal/pool/pick.go b/internal/pool/pick.go
+index ab22fd9..9fac838 100644
 --- a/internal/pool/pick.go
 +++ b/internal/pool/pick.go
-@@ -257,6 +257,10 @@
- 		}
+@@ -258,6 +258,10 @@ func (p *Pool) pickEarliestExpiryLocked(tried map[string]bool, now time.Time, re
  		if e.disabled || e.manualDisabled || e.refreshRiskActive(now) {
  			continue // 禁用/手动停用的账号永不参与兜底
-+		}
+ 		}
 +		// A gateway 401 pause must also apply when every account is cooling.
 +		if e.reason == gateway401Reason && now.Before(e.until) {
 +			continue
- 		}
++		}
  		if e.coolKind == CoolHard && !e.until.IsZero() && now.Before(e.until) {
  			continue // 余额耗尽号（处于有效 hard 冷却期）不参与兜底：等签到恢复，调了必 402
+ 		}
+diff --git a/internal/pool/pool.go b/internal/pool/pool.go
+index 66d536c..84b09fd 100644
+--- a/internal/pool/pool.go
++++ b/internal/pool/pool.go
+@@ -12,6 +12,7 @@ import (
+ )
+ 
+ type Pool struct {
++	gateway gatewayGuard
+ 	mu      sync.RWMutex
+ 	byUID   map[string]*entry
+ 	stateFp string
 diff --git a/internal/server/gateway401.go b/internal/server/gateway401.go
 new file mode 100644
+index 0000000..faaf7b0
 --- /dev/null
 +++ b/internal/server/gateway401.go
-@@ -0,0 +1,23 @@
-+package server
-+
-+import "strings"
-+
-+// Match only the generic APISIX error document, never an API business error.
-+func isGateway401Page(body string) bool {
-+	if len(body) > 4096 {
-+		return false
-+	}
-+	page := strings.ToLower(strings.TrimSpace(body))
-+	if !(strings.HasPrefix(page, "<html>") || strings.HasPrefix(page, "<!doctype html>")) ||
-+		!strings.Contains(page, "<title>401 authorization required</title>") ||
-+		!strings.Contains(page, "<h1>401 authorization required</h1>") ||
-+		!strings.Contains(page, "apisix") {
-+		return false
-+	}
-+	for _, signal := range []string{"12153", "invalid", "token", "revok", "expired", "session", "banned", "disabled", "suspend", "forbidden", "captcha", "denied", "blocked", "challenge", "account", "{", "封禁", "过期", "失效", "风控"} {
-+		if strings.Contains(page, signal) {
-+			return false
-+		}
-+	}
-+	return true
-+}
-diff --git a/internal/server/gateway401_test.go b/internal/server/gateway401_test.go
-new file mode 100644
---- /dev/null
-+++ b/internal/server/gateway401_test.go
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,82 @@
 +package server
 +
 +import (
++	"fmt"
++	"log"
++	"net/http"
++	"time"
++	"workbuddy2api/internal/upstream"
++)
++
++func retrySeconds(d time.Duration) int64 {
++	if d <= 0 {
++		return 0
++	}
++	return int64((d-1)/time.Second) + 1
++}
++
++// Don't log arbitrary user-supplied model names, even on the ordinary chat row.
++func diagnosticModel(model string) string {
++	switch model {
++	case "deepseek-v4.1-flash", "deepseek-v4.1-pro", "glm-5.2", "hy4flash-free", "hy4.1flash", "kimi-k2.7":
++		return model
++	}
++	return "other"
++}
++
++func (h *Handler) pauseChat(w http.ResponseWriter, st *chatStat) bool {
++	d := h.cfg.Pool.Gateway401Wait()
++	if d <= 0 {
++		return false
++	}
++	st.uid, st.nick, st.model = "", "", diagnosticModel(st.model)
++	st.status = http.StatusServiceUnavailable
++	seconds := retrySeconds(d)
++	w.Header().Set("Retry-After", fmt.Sprint(seconds))
++	writeOpenAIErrorHint(w, st.status, "upstream_gateway_paused",
++		fmt.Sprintf("Multiple accounts received gateway 401. Chat paused. Retry in %d seconds.", seconds),
++		"Wait before retrying. Check the provider authorization if this persists.")
++	return true
++}
++
++func (h *Handler) deniedChat(w http.ResponseWriter, st *chatStat, uid, model string, err *upstream.Error) {
++	p := h.cfg.Pool
++	st.status = http.StatusServiceUnavailable
++	st.uid, st.nick, st.model = "", "", diagnosticModel(model)
++	action := "auth_failure"
++	message := "Upstream rejected authorization. Check account status."
++	code := "upstream_authorization_failed"
++	var wait time.Duration
++	switch err.Msg {
++	case "incomplete":
++		action = "read_failed"
++	case "apisix":
++		wait = p.PauseGateway401(uid, err.RetryAfter)
++		code = "upstream_gateway_unauthorized"
++		message = "Upstream gateway returned HTTP 401. Request stopped."
++		action = "cooldown"
++	case "expired":
++		wait = p.PauseExpired401(uid, err.RetryAfter)
++		action = "expired_cooldown"
++	case "session_dead":
++		p.Disable(uid, "12153 session dead")
++		action = "reauthorize"
++	case "revoked":
++		p.Disable(uid, "401 revoked")
++		action = "reauthorize"
++	default:
++		if p.NoteAuthFailure(uid, "401 auth rejected") {
++			action = "reauthorize"
++		}
++	}
++	log.Printf("WARN: [gateway401] event=chat_rejected time=%s reason=%s account=%s model=%s trace=%s action=%s retry_seconds=%d",
++		time.Now().UTC().Format(time.RFC3339), err.Msg, upstream.DiagnosticID("account", uid), st.model, err.Trace401, action, retrySeconds(max(wait, err.RetryAfter)))
++	if h.pauseChat(w, st) {
++		return
++	}
++	if seconds := retrySeconds(max(wait, err.RetryAfter)); seconds > 0 {
++		w.Header().Set("Retry-After", fmt.Sprint(seconds))
++		message += fmt.Sprintf(" Retry in %d seconds.", seconds)
++	}
++	writeOpenAIErrorHint(w, st.status, code, message, "Verify authorization with the provider before retrying.")
++}
+diff --git a/internal/server/gateway401_guard_test.go b/internal/server/gateway401_guard_test.go
+new file mode 100644
+index 0000000..6e2820d
+--- /dev/null
++++ b/internal/server/gateway401_guard_test.go
+@@ -0,0 +1,111 @@
++package server
++
++import (
++	"bytes"
++	"io"
++	"log"
++	"net/http"
 +	"net/http/httptest"
 +	"strings"
 +	"testing"
 +	"time"
 +	"workbuddy2api/internal/auth"
 +	"workbuddy2api/internal/pool"
++)
++
++func TestGateway401Sanitized(t *testing.T) {
++	var logs bytes.Buffer
++	prev := log.Writer()
++	log.SetOutput(&logs)
++	defer log.SetOutput(prev)
++	for _, tc := range []struct {
++		description, reason string
++		disabled            bool
++	}{
++		{"access token revoked", "revoked", true},
++		{"access token expired", "expired", false},
++		{"unknown", "invalid_token", false},
++	} {
++		p := testPoolWith(&auth.Auth{UID: "private-user", Nickname: "private-name", AccessToken: "private-access", ExpiresAt: 9999999999})
++		calls := 0
++		up := newFakeUpstream(t, nil)
++		up.HTTP.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
++			calls++
++			head := make(http.Header)
++			head.Set("WWW-Authenticate", "Bearer error=\"invalid_token\", error_description=\""+tc.description+" private-description\"")
++			head.Set("X-Request-ID", "private-trace")
++			head.Set("Set-Cookie", "private-cookie")
++			return &http.Response{StatusCode: 401, Header: head, Body: io.NopCloser(strings.NewReader(gatewayHTML + "private-body"))}, nil
++		})
++		h := NewHandler(Config{Pool: p, Upstream: up})
++		rec := httptest.NewRecorder()
++		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader("{\"model\":\"private-model\",\"messages\":[]}")))
++		st, _ := p.Status("private-user")
++		if calls != 1 || rec.Code != 503 || st.Disabled != tc.disabled || st.InFlight != 0 || p.Gateway401Wait() != 0 ||
++			(tc.reason == "expired" && !st.Cooling) || !strings.Contains(logs.String(), "reason="+tc.reason+" ") ||
++			strings.Contains(logs.String()+rec.Body.String(), "private-") {
++			t.Fatalf("unsafe diagnostic or wrong policy for %s", tc.reason)
++		}
++		p.Close()
++	}
++}
++
++func TestGateway401InFlight(t *testing.T) {
++	p := testPoolWith(&auth.Auth{UID: "active", AccessToken: "fake", ExpiresAt: 9999999999})
++	defer p.Close()
++	start := make(chan struct{})
++	resume := make(chan struct{})
++	up := newFakeUpstream(t, func(_ string) (int, string, bool) { close(start); <-resume; return 200, sseOK, true })
++	h := NewHandler(Config{Pool: p, Upstream: up})
++	send := func() int {
++		rec := httptest.NewRecorder()
++		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader("{\"model\":\"glm-5.2\",\"messages\":[],\"stream\":true}")))
++		return rec.Code
++	}
++	result := make(chan int, 1)
++	go func() { result <- send() }()
++	select {
++	case <-start:
++	case <-time.After(3 * time.Second):
++		close(resume)
++		t.Fatal("no stream")
++	}
++	for _, uid := range []string{"two", "three"} {
++		p.Add(&auth.Auth{UID: uid})
++		p.PauseGateway401(uid, 0)
++	}
++	blocked := send()
++	close(resume)
++	if <-result != 200 || blocked != 503 {
++		t.Fatal("paused existing stream or accepted new request")
++	}
++}
++
++func TestGateway401SingleRecovery(t *testing.T) {
++	p := testPoolWith(&auth.Auth{UID: "solo", AccessToken: "fake", ExpiresAt: 9999999999})
++	defer p.Close()
++	calls := 0
++	up := newFakeUpstream(t, func(_ string) (int, string, bool) {
++		calls++
++		if calls == 1 {
++			return 401, gatewayHTML, false
++		}
++		return 200, sseOK, true
++	})
++	h := NewHandler(Config{Pool: p, Upstream: up})
++	send := func() int {
++		rec := httptest.NewRecorder()
++		h.ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader("{\"model\":\"glm-5.2\",\"messages\":[],\"stream\":true}")))
++		return rec.Code
++	}
++	if send() != 503 || calls != 1 {
++		t.Fatal("expected single denial")
++	}
++	p.Cooldown("solo", pool.CoolSoft, -time.Second, "elapsed")
++	if send() != 200 || calls != 2 {
++		t.Fatal("did not recover")
++	}
++	if st, _ := p.Status("solo"); st.Disabled || st.Cooling || st.SoftStreak != 0 {
++		t.Fatal("cooldown not reset")
++	}
++}
+diff --git a/internal/server/gateway401_test.go b/internal/server/gateway401_test.go
+new file mode 100644
+index 0000000..df690f3
+--- /dev/null
++++ b/internal/server/gateway401_test.go
+@@ -0,0 +1,95 @@
++package server
++
++import (
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"workbuddy2api/internal/auth"
++	"workbuddy2api/internal/upstream"
 +)
 +
 +const gatewayHTML = "<html>\r\n<head><title>401 Authorization Required</title></head>\r\n<body><center><h1>401 Authorization Required</h1></center><hr><center>APISIX</center></body></html>"
@@ -177,12 +578,8 @@ new file mode 100644
 +		p.SetCredits(uid, 1000)
 +	}
 +	calls := 0
-+	ok := false
 +	up := newFakeUpstream(t, func(_ string) (int, string, bool) {
 +		calls++
-+		if ok {
-+			return 200, sseOK, true
-+		}
 +		return 401, gatewayHTML, false
 +	})
 +	h := NewHandler(Config{Pool: p, Upstream: up})
@@ -194,7 +591,7 @@ new file mode 100644
 +	first := send()
 +	firstCalls := calls
 +	for i := 1; i < 15; i++ {
-+		if rec := send(); rec.Code != 503 {
++		if rec := send(); rec.Code != 503 || rec.Header().Get("Retry-After") != "300" || !strings.Contains(rec.Body.String(), "upstream_gateway_paused") {
 +			t.Errorf("unexpected status %d", rec.Code)
 +		}
 +	}
@@ -209,17 +606,15 @@ new file mode 100644
 +		held += s.InFlight
 +	}
 +	t.Logf("first=%d total=%d disabled=%d cooling=%d inflight=%d", firstCalls, calls, disabled, cooling, held)
-+	if firstCalls != 1 || calls != 5 || disabled != 0 || cooling != 5 || held != 0 || first.Code != 503 || first.Header().Get("Retry-After") == "" || !strings.Contains(first.Body.String(), "upstream_gateway_unauthorized") {
++	if firstCalls != 1 || calls != 2 || disabled != 0 || cooling != 2 || held != 0 || first.Code != 503 || first.Header().Get("Retry-After") == "" || !strings.Contains(first.Body.String(), "upstream_gateway_unauthorized") {
 +		t.Fatal("generic gateway 401 spread or persisted")
 +	}
-+	ok = true
-+	p.Cooldown("A", pool.CoolSoft, -time.Second, "test elapsed")
-+	if rec := send(); rec.Code != 200 || calls != 6 {
-+		t.Fatal("normal service did not resume after expiry")
-+	}
-+	st, _ := p.Status("A")
-+	if st.Disabled || st.Cooling || st.SoftStreak != 0 {
-+		t.Fatal("success must clear backoff")
++	for _, path := range []string{"/status", "/healthz"} {
++		rec := httptest.NewRecorder()
++		h.ServeHTTP(rec, httptest.NewRequest("GET", path, nil))
++		if rec.Code != 200 || (path == "/status" && !strings.Contains(rec.Body.String(), "gateway401_pause_seconds")) {
++			t.Fatal("read-only management blocked", path)
++		}
 +	}
 +}
 +
@@ -246,34 +641,221 @@ new file mode 100644
 +func TestGateway401ObservedPrefix(t *testing.T) {
 +	// The upstream log truncates the provider document at 200 bytes.
 +	prefix := "<html>\r\n<head><title>401 Authorization Required</title></head>\r\n<body>\r\n<center><h1>401 Authorization Required</h1></center>\r\n<hr><center>openresty</center>\r\n<p><em>Powered by <a href=\"https://apisix"
-+	if !isGateway401Page(prefix) || !isGateway401Page(prefix+".example/\">APISIX</a></em></p></body></html>\n<!-- padding -->") {
++	if !upstream.IsGateway401Page(prefix) || !upstream.IsGateway401Page(prefix+".example/\">APISIX</a></em></p></body></html>\n<!-- padding -->") {
 +		t.Fatal("APISIX response must not depend on the footer")
 +	}
 +	for _, signal := range []string{"12153", "invalid_grant", "expired", "revoked", "access denied", "account disabled", "token", "captcha", "blocked", "session", "封禁", "风控"} {
-+		if isGateway401Page(prefix + signal + "</html>") {
++		if upstream.IsGateway401Page(prefix + signal + "</html>") {
 +			t.Errorf("ignored explicit marker %s", signal)
 +		}
 +	}
 +}
 diff --git a/internal/server/handler.go b/internal/server/handler.go
+index 68c4f10..9a211f2 100644
 --- a/internal/server/handler.go
 +++ b/internal/server/handler.go
-@@ -960,6 +960,18 @@
- 			} else {
+@@ -296,6 +296,7 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
+ 	// 只新增字段，既有 total/healthy/cooling/disabled/in_flight_full 汇总键不变（零回归）。
+ 	writeJSON(w, http.StatusOK, map[string]any{
+ 		"accounts":       h.cfg.Pool.List(),
++		"gateway401_pause_seconds": retrySeconds(h.cfg.Pool.Gateway401Wait()),
+ 		"total":          total,
+ 		"healthy":        healthy,
+ 		"cooling":        cooling,
+@@ -655,6 +656,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 	// 的（会更晚，让客户端白等一整个周期）。
+ 	var earliestRateBody string
+ 	var earliestRateAt time.Time
++	if h.pauseChat(w, st) {
++		return
++	}
+ 
+ 	// 会话粘性：从请求体提取会话键并解析绑定号（找不到/无效则 stickyUID 为空，走普通轮换）。
+ 	// 按模型解析：同一个会话可能换模型，绑定号若在当前模型上被 6004 限额（对其他模型
+@@ -817,6 +821,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 
+ 	modelBlocksCleared := false
+ 	for i := 0; i < h.cfg.MaxRotate; i++ {
++		if h.pauseChat(w, st) {
++			return
++		}
+ 		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
+ 		var acct *auth.Auth
+ 		if stickyUID != "" && !(budgetMode && hotAccounts[stickyUID]) {
+@@ -929,6 +936,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		// 传 r.Context()：客户端断连/请求取消立即中断在途上游调用并释放租约，
+ 		// 不再让"幽灵请求"占满账号在途名额直到 IdleTimeout。
++		if h.pauseChat(w, st) {
++			return
++		}
+ 		rc, status, respBody, terr := h.cfg.Upstream.ChatStreamContext(r.Context(), acct, body, clientIP, chatMeta)
+ 		// 分类信封一次成型：upstream 已在错误路径返回 *upstream.Error（Kind +
+ 		// Retry-After 头解析，见 ChatStreamContext 注释）。传输层错误（非 *Error）走
+@@ -961,6 +971,11 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  				kind = upstream.Classify(status, string(respBody))
  				uerr = &upstream.Error{Kind: kind, Status: status, Msg: string(respBody)}
-+			}
-+			// A generic APISIX denial does not establish credential revocation.
-+			// Fail this request closed without replaying it on another account.
-+			if kind == upstream.ErrAuthRejected && status == http.StatusUnauthorized && isGateway401Page(string(respBody)) {
-+				wait := h.cfg.Pool.PauseGateway401(acct.UID, uerr.RetryAfter)
-+				fail(acct.UID)
-+				st.status = http.StatusServiceUnavailable
-+				w.Header().Set("Retry-After", fmt.Sprint((wait+time.Second-1)/time.Second))
-+				writeOpenAIErrorHint(w, st.status, "upstream_gateway_unauthorized",
-+					"Upstream gateway returned HTTP 401. Request stopped.",
-+					"Account temporarily paused. If this persists, verify authorization in the provider console.")
-+				return
  			}
++			if status == http.StatusUnauthorized {
++				h.deniedChat(w, st, acct.UID, bareModel, uerr)
++				fail(acct.UID)
++				return
++			}
  			// 渠道校验是本次请求被拒，不能据此给整个账号写冷却。先做一次
  			// 请求级抢救（system 文本搬进首条 user），仍被拦就透传原始拒绝并
+ 			// 停止换号，避免同一报文连坐整个账号池。
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index e0a1248..0c347d4 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -159,6 +159,7 @@ func (r errorRule) hit(body, lower string) bool {
+ 
+ // Error 带分类的上游错误。
+ type Error struct {
++	Trace401 string // Process-local pseudonym only, never a raw header.
+ 	Kind   ErrKind
+ 	Status int
+ 	Msg    string
+@@ -1521,6 +1522,12 @@ func (c *Client) ChatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+ 			cancel()
+ 			// body 读失败（掐流/截断）→ 传输层错误：半截 raw 不交回调用方进 Classify，
+ 			// 否则 handler 侧 applyErrorPolicy 会按误判分类罚号。
++			if resp.StatusCode == http.StatusUnauthorized {
++				if rerr != nil {
++					return nil, resp.StatusCode, nil, &Error{Status: resp.StatusCode, Kind: ErrAuthRejected, Msg: "incomplete", Trace401: "-"}
++				}
++				return nil, resp.StatusCode, nil, chat401(resp.Header, raw)
++			}
+ 			if rerr != nil {
+ 				log.Printf("ERR: [upstream] chat_stream acct=%s: read body: %v", logfmt.Label(a.UID, a.Nickname), rerr)
+ 				return nil, 0, nil, fmt.Errorf("read body: %w", rerr)
+diff --git a/internal/upstream/gateway401.go b/internal/upstream/gateway401.go
+new file mode 100644
+index 0000000..5c23461
+--- /dev/null
++++ b/internal/upstream/gateway401.go
+@@ -0,0 +1,88 @@
++package upstream
++
++import (
++	"crypto/hmac"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/hex"
++	"net/http"
++	"regexp"
++	"strings"
++)
++
++// Match only the generic APISIX error document, never an API business error.
++func IsGateway401Page(body string) bool {
++	if len(body) > 4096 {
++		return false
++	}
++	page := strings.ToLower(strings.TrimSpace(body))
++	if !(strings.HasPrefix(page, "<html>") || strings.HasPrefix(page, "<!doctype html>")) ||
++		!strings.Contains(page, "<title>401 authorization required</title>") ||
++		!strings.Contains(page, "<h1>401 authorization required</h1>") ||
++		!strings.Contains(page, "apisix") {
++		return false
++	}
++	for _, signal := range []string{"12153", "invalid", "token", "revok", "expired", "session", "banned", "disabled", "suspend", "forbidden", "captcha", "denied", "blocked", "challenge", "account", "{", "封禁", "过期", "失效", "风控"} {
++		if strings.Contains(page, signal) {
++			return false
++		}
++	}
++	return true
++}
++
++// Only enums and a process-local digest cross the HTTP boundary.
++// A generic invalid_token alone does not prove that a session was revoked.
++var (
++	bearerInvalid   = regexp.MustCompile(`(?i)(?:^|[ ,])error\s*=\s*"?invalid_token"?(?:,|\s|$)`)
++	revokedEvidence = regexp.MustCompile(`(?i)\b(?:(?:access[ _-]?token|session|token)\s+(?:provided\s+)?(?:(?:has been|is|was)\s+)?revoked|revoked[ _-](?:access[ _-]?)?token|token_revoked)\b`)
++	expiredEvidence = regexp.MustCompile(`(?i)\b(?:(?:access[ _-]?token|token)\s+(?:(?:has|is)\s+)?expired|expired[ _-](?:access[ _-]?)?token|token_expired)\b`)
++)
++
++var logSecret = func() [32]byte {
++	var k [32]byte
++	if _, err := rand.Read(k[:]); err != nil {
++		panic("cannot initialize anonymous diagnostics")
++	}
++	return k
++}()
++
++func DiagnosticID(kind, value string) string {
++	if value == "" {
++		return "-"
++	}
++	h := hmac.New(sha256.New, logSecret[:])
++	h.Write([]byte(kind + "\x00" + value))
++	return hex.EncodeToString(h.Sum(nil)[:8])
++}
++
++func chat401(headers http.Header, body []byte) *Error {
++	raw := string(body)
++	kind := Classify(http.StatusUnauthorized, raw)
++	reason := "auth_rejected"
++	auth := strings.TrimSpace(headers.Get("WWW-Authenticate"))
++	if len(auth) > 4096 {
++		auth = "unknown"
++	}
++	invalid := strings.HasPrefix(strings.ToLower(auth), "bearer ") && bearerInvalid.MatchString(auth)
++	switch {
++	case kind == ErrSessionDead:
++		reason = "session_dead"
++	case invalid && revokedEvidence.MatchString(auth):
++		reason = "revoked"
++	case invalid && expiredEvidence.MatchString(auth):
++		reason = "expired"
++	case invalid:
++		reason = "invalid_token"
++	case kind == ErrAuthRejected && IsGateway401Page(raw) && (auth == "" || strings.EqualFold(auth, "Bearer") || (strings.HasPrefix(strings.ToLower(auth), "bearer ") && !strings.Contains(strings.ToLower(auth), "error"))):
++		reason = "apisix"
++	}
++	trace := "-"
++	for _, field := range []string{"X-Request-ID", "X-Trace-ID", "Traceparent", "X-ApiSix-Request-ID"} {
++		if s := headers.Get(field); s != "" {
++			trace = DiagnosticID("trace", s)
++			break
++		}
++	}
++	retry, _ := ParseRetryAfter(headers)
++	return &Error{Kind: kind, Status: http.StatusUnauthorized, Msg: reason, RetryAfter: retry, Trace401: trace}
++}
+diff --git a/internal/upstream/gateway401_test.go b/internal/upstream/gateway401_test.go
+new file mode 100644
+index 0000000..46aa51c
+--- /dev/null
++++ b/internal/upstream/gateway401_test.go
+@@ -0,0 +1,30 @@
++package upstream
++
++import (
++	"net/http"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestGateway401Classification(t *testing.T) {
++	for _, tc := range []struct{ header, body, reason string }{
++		{"Bearer error=\"invalid_token\", error_description=\"The access token has been revoked\"", "", "revoked"},
++		{"Bearer error=\"invalid_token\", error_description=\"The access token provided has been revoked\"", "", "revoked"},
++		{"Bearer error=\"invalid_token\", error_description=\"The access token expired\"", "", "expired"},
++		{"Bearer error=\"invalid_token\"", "", "invalid_token"},
++		{"Bearer error=\"invalid_token\", error_description=\"token not revoked\"", "", "invalid_token"},
++		{"", "", "auth_rejected"},
++		{"", "{\"code\":12153}", "session_dead"},
++	} {
++		header := make(http.Header)
++		header.Set("WWW-Authenticate", tc.header)
++		header.Set("X-Request-ID", "redaction-fixture")
++		header.Set("Retry-After", "390")
++		got := chat401(header, []byte(tc.body))
++		if got.Msg != tc.reason || got.RetryAfter != 390*time.Second || len(got.Trace401) != 16 ||
++			strings.Contains(got.Trace401, "fixture") || got.Trace401 == DiagnosticID("account", "redaction-fixture") {
++			t.Errorf("unexpected category or trace for %s", tc.reason)
++		}
++	}
++}
