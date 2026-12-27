@@ -164,10 +164,11 @@ class DailyCreditQuotaTest(unittest.TestCase):
         self.enterContext(mock.patch.object(upstreamsvc, 'list_upstreams', return_value=groups))
         self.enterContext(mock.patch.object(accounts, '_group', side_effect=lambda i: i))
         self.enterContext(mock.patch.object(accounts, '_require_dir', side_effect=lambda i: i))
+        files = {i: {'a': 'shared', 'b': str(i)} for i in (1, 2)}
         self.enterContext(mock.patch.object(accounts.wb2api, 'list_auth_accounts',
-            side_effect=lambda i: [{'uid': 'shared', 'file': 'a'}, {'uid': str(i), 'file': 'b'}]))
-        self.enterContext(mock.patch.object(accounts.wb2api, 'read_account_file', return_value={}))
-        self.enterContext(mock.patch.object(accounts, '_auth_dict', return_value={}))
+            side_effect=lambda i: [{'uid': uid, 'file': name} for name, uid in files[i].items()]))
+        self.enterContext(mock.patch.object(accounts.wb2api, 'read_account_file',
+            side_effect=lambda name, i: {'account': {'uid': files[i][name]}}))
         credits = self.enterContext(mock.patch.object(accounts.creditsvc, 'get_credits',
             new_callable=mock.AsyncMock, return_value=(True, 4.25, '', True, 1, [])))
         self.enterContext(mock.patch.object(poolbalance, '_cached', None))
@@ -194,15 +195,24 @@ class DailyCreditQuotaTest(unittest.TestCase):
     def test_pool_never_returns_partial_or_invalid_total(self):
         headers = {'Authorization': 'Bearer ' + self.key()['key']}
         groups, credits = self.pool_fixture()
-        for value in (None, -1, True, float('nan'), float('inf')):
-            credits.return_value = (True, value, '', True, 1, [])
+
+        def assert_unavailable():
+            # A 503 before the first group's balance lookup must not pass this test.
+            credits.reset_mock()
             self.assertEqual(self.client.get('/v1/pool-balance', headers=headers).status_code, 503)
+            self.assertCountEqual(
+                [call.args[0]['uid'] for call in credits.await_args_list], ['shared', '1'])
+
+        for value in (None, -1, True, float('nan'), float('inf')):
+            with self.subTest(value=value):
+                credits.return_value = (True, value, '', True, 1, [])
+                assert_unavailable()
         credits.return_value = (True, 1, '', True, 1, [])
-        groups[-1]['auth_dir'] = None
-        self.assertEqual(self.client.get('/v1/pool-balance', headers=headers).status_code, 503)
-        groups[-1]['auth_dir'] = 'mock'
-        credits.side_effect = TimeoutError
-        self.assertEqual(self.client.get('/v1/pool-balance', headers=headers).status_code, 503)
+        with self.subTest(reason='unmanaged group'), mock.patch.dict(groups[-1], auth_dir=None):
+            assert_unavailable()
+        with self.subTest(reason='timeout'):
+            credits.side_effect = TimeoutError
+            assert_unavailable()
 
     def test_unlimited_still_tracks_and_key_removal_clears_day(self):
         key = self.key(daily_quota_credit=0)
