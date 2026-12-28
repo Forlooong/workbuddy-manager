@@ -4,7 +4,7 @@
 
 **腾讯 CodeBuddy 账号池管理控制台 · OpenAI 兼容反代网关**
 
-面向 [`workbuddy2api`](https://github.com/Sliverkiss/workbuddy2api) 的 Web 管理端：扫码纳管、定时签到与保活、密钥分发、IP 与模型白名单、日志与用量统计；上游源码随发布包分发（MIT），迁移见[部署指南](deploy/README.md#〇上游源码从哪来随发布包分发)。
+WorkBuddy Manager 提供扫码纳管、定时签到与保活、密钥分发、IP 与模型白名单、日志与用量统计。本仓库同时维护 Web 管理端和配套的 `workbuddy2api`。上游源码沿用 MIT 许可，随[正式发布包](https://github.com/ithtelab/workbuddy-manager/releases/latest)分发。安装和迁移见[部署指南](deploy/README.md#〇上游源码从哪来随发布包分发)。
 
 ![Next.js](https://img.shields.io/badge/Next.js-15-000000?logo=nextdotjs&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white)
@@ -75,16 +75,23 @@
 
 ### 账号管理
 
-- **扫码纳管** —— 微信 / QQ 扫码授权，成功后自动每日签到、写授权文件、重载上游
+- **扫码纳管** —— 微信 / QQ 扫码授权。重登沿用原线路，授权后遇到临时写入失败，可在弹窗内重试保存
+- **登录保护** —— 面板和网关共用续期锁与等待时间。旧请求的失败不会计入新登录，明确撤销后仍需重新授权
 - **有效期监控** —— 进度条 + 临期预警；一键续期、连通性探测、手动签到
 - **账号分组** —— 多个账号池分组管理，列表、签到、密钥各自独立
 - **积分与到期** —— 实时余额、按余额分级着色、快过期积分倒计时
+- **官方用量** —— 按需查看今天、近 7 天或本月的记录。最多取前 100 条，未取全时标为小计
+- **保留积分** —— 每个账号可单独设置下限，默认关闭。达到下限时仅接收已确认零倍率的聊天请求。[适用范围与限制](docs/features.md#账号管理)
+- **单账号接单** —— 可让同一版本的会话和模型共用一个账号，查看当前账号、冷却和重新登录提示。默认关闭。同址但有独立账号目录的分组可以分别开启。[设置与交接条件](docs/features.md#账号管理)
 - **任务记录** —— 签到 / 旅行 / 活跃 / 保活的执行结果与积分流水分页可查
 
 ### 反代网关（对外 `/v1`）
 
 - **OpenAI 兼容** —— 标准 SDK 直连，流式与非流式都支持
+- **Claude Code 网页搜索** —— 支持独立搜索请求、流式结果和分组密钥
+- **[按模型设置系统提示词](docs/model-prompts.md)** —— 按模型选择追加、替换或透传，新请求会自动使用更新后的规则
 - **多密钥分发** —— 每把密钥独立设版本、有效期、IP 数、IP / 模型白名单与额度
+- **客户端配置** —— 管理员可按版本导出 OpenCode 和 Claude Code 的 JSON 配置。导出文件含完整密钥，请妥善保管
 - **模型别名映射** —— 把下游在用的名字映到实际模型，迁移无感
 - **模型中心** —— 账号可用模型单列一页：上下文、最大输出、思考档位
 - **生图台 / 生视频台** —— 模型中心内的两个台：选模型、写提示词（可选让聊天模型先优化一遍）、出图或提交视频任务并轮询进度；真实消耗积分，仅管理员可用
@@ -188,13 +195,11 @@
 docker run -d --name workbuddy-manager -p 127.0.0.1:7864:7864 -v /opt/workbuddy-manager/data:/app/data ghcr.io/ithtelab/workbuddy-manager:latest
 ```
 
-> 可选：要用「切换到 WorkBuddy 桌面端登录账号」，再加一条挂载把宿主 auth 目录
-> 挂进容器（默认不加 = 关闭，按钮置灰并给引导）：
-> `-v "$HOME/Library/Application Support/CodeBuddyExtension/Data/Public/auth:/host-workbuddy-auth"`
-> （macOS；Windows 用 `~/AppData/Local/...`，Linux 用 `~/.local/share/...`）。
-> 用 compose 部署时，跑 `bash deploy/enable-desktop-switch.sh` 可**自动检测系统**
-> 并把对应平台的路径写进 `.env`（`--disable` 关闭、`--path` 手动指定），
-> 再 `docker compose up -d` 即可。
+> **桌面端账号切换默认关闭。** 无需切换的服务器不用配置，账号页会隐藏按钮和提示。
+> 如需启用，在装有桌面端的宿主机上运行 `bash deploy/enable-desktop-switch.sh`，
+> 再用原来的 Compose 文件执行 `up -d` 重建容器。使用 `docker run` 时，只挂载已有的
+> `auth` 目录。5.13.1+ 国内版挂到 `/app/.workbuddy/auth`，国际版挂到
+> `/app/.workbuddy-ai/auth`，旧版挂到 `/host-workbuddy-auth`。
 
 **③ 服务器一键脚本（装依赖、拉包、配 systemd）**
 
@@ -204,12 +209,11 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ithtelab/workbuddy-manager/m
 
 装完浏览器打开 `http://<服务器>:7864`，首次启动的日志里会打印初始管理员密码。
 
-> **可选：WorkBuddy 桌面端账号切换**（账号页操作列新增的切换按钮）。原生 systemd
-> 部署时加 `--enable-desktop-switch`，脚本会检测当前系统、算出桌面登录态目录
-> （macOS `~/Library/Application Support/...`、Linux `~/.local/share/...`），写入
-> `.env` 的 `WB_DESKTOP_AUTH_DIR` 并放宽 systemd 权限：
-> `sudo bash deploy/install.sh --enable-desktop-switch`。
-> 默认不启用；Docker 部署请改用 compose 的 `WB_DESKTOP_AUTH_HOST` 挂载。
+> **从旧版升级**时，已填写的桌面路径和现有挂载继续生效。此前依靠自动探测的用户，
+> 请在桌面端所在主机的项目目录运行 `bash deploy/enable-desktop-switch.sh`，
+> 确认管理端服务有权读写登录目录，然后重启管理端。关闭时加 `--disable` 并再次重启。
+> Windows 可在安装时勾选「启用 WorkBuddy 桌面端账号切换」。部署方式和手动配置见
+> [桌面端账号切换](deploy/README.md#桌面端账号切换)。
 
 > 上游源码随发布包一起分发，装完即可用。反向代理与 HTTPS、端口收敛、Windows 原生
 > 部署（无需 Docker）、本地开发等细节见 [部署指南](deploy/README.md) 与
@@ -266,7 +270,7 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ithtelab/workbuddy-manager/m
 
 ## 安全说明
 
-- 密钥用哈希校验，明文只在创建时展示一次、之后仅管理员可在密钥页再查看 / 复制（逐次记审计）；账号凭据不返回前端
+- 密钥用哈希校验，创建后默认隐藏。创建密钥、从列表读取明文和生成配置会记入审计。账号列表不展示登录凭据
 - 入站 IP 白 / 黑名单（支持 CIDR）、每把密钥的 IP 与模型白名单
 - 敏感操作全部留审计日志（谁、什么时候、做了什么）
 - 发布包校验：一键更新会核对发布页给的 sha256 与文件大小，不符即拒绝安装
@@ -344,7 +348,7 @@ CI 会构建前端、打包产物、从 CHANGELOG 提取对应版本段落作为
 
 - [**LINUX DO**](https://linux.do) —— 本项目的发布与交流社区
 - [**linux-do/cdk**](https://github.com/linux-do/cdk)（MIT）—— 界面设计令牌与浮动底栏组件来源，本项目 UI 视觉与其保持一致
-- [**Sliverkiss/workbuddy2api**](https://github.com/Sliverkiss/workbuddy2api) —— 底层账号池与 OpenAI 兼容代理（MIT；源码随本项目的发布包分发，版权归原作者）
+- **Sliverkiss/workbuddy2api** —— 底层账号池与 OpenAI 兼容代理的原项目。配套版本保留原作者的 MIT 许可和版权声明，源码随本项目发布包分发。
 - [**lbjlaq/Antigravity-Manager**](https://github.com/lbjlaq/Antigravity-Manager) —— 管理端功能形态参考
 
 ---

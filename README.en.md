@@ -4,7 +4,7 @@
 
 **Management console for Tencent CodeBuddy account pools · OpenAI-compatible gateway**
 
-A web console for [`workbuddy2api`](https://github.com/Sliverkiss/workbuddy2api): QR onboarding, scheduled check-in and keep-alive, per-group key distribution, IP and model allowlists, request logs and usage stats; the upstream source ships inside the release package (MIT) — see the [deployment guide](deploy/README.md#〇上游源码从哪来随发布包分发) for migration.
+WorkBuddy Manager provides QR onboarding, scheduled check-ins and keep-alives, per-group keys, IP and model allowlists, request logs and usage statistics. This repository maintains both the web console and its paired `workbuddy2api` server. The [release package](https://github.com/ithtelab/workbuddy-manager/releases/latest) includes the server source under the MIT license. See the [deployment guide](deploy/README.md#〇上游源码从哪来随发布包分发) for installation and migration.
 
 ![Next.js](https://img.shields.io/badge/Next.js-15-000000?logo=nextdotjs&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white)
@@ -83,16 +83,24 @@ upstream repo is gone, and its source is now maintained here.
 
 ### Accounts
 
-- **QR onboarding** — WeChat / QQ scan-to-authorize, then daily check-in, auth file write and upstream reload
+- **QR onboarding** — Authorize with WeChat or QQ. Signing in again keeps the account’s assigned route. Retry a failed local save in the dialog while the authorization remains valid.
+- **Session recovery** — The gateway and panel coordinate renewals and share retry delays. Late failures from a previous login do not count against a new one. Revoked sessions still require authorization.
 - **Token monitoring** — expiry bars with warnings, one-click renewal, connectivity probe, manual check-in
 - **Account groups** — several pools side by side; lists, check-in and keys stay per-group
 - **Credits & expiry** — live balance, graded colouring, countdown for soon-to-expire credits
+- **Official usage** — Check today, the last seven days or the current month on demand. The panel labels partial results from the first 100 records as a subtotal.
+- **Credit reserve** — optionally reserve a balance per account. At or below that amount, only chat models with a verified zero multiplier can run. The final charge may exceed the reserve.
+- **Single-account mode** — optionally use one account per region across models and sessions. Groups that share an endpoint but use separate account directories can enable it independently. The console shows the active account, cooldown and sign-in status. [Scope and handoff conditions](docs/features.md#账号管理)
 - **Task history** — check-in / travel / activity / keep-alive results and credit flow, paged
 
 ### Gateway (`/v1`)
 
+- **Claude Code web search** — supports standalone search requests and streaming results within the key’s assigned account group and region.
+- **[Per-model system prompts](docs/model-prompts.md)** — append, replace or pass through the client's system prompt. Changes apply to new requests.
+
 - **OpenAI compatible** — standard SDKs connect directly; streaming and non-streaming
 - **Key distribution** — per-key realm, expiry, IP count, IP / model allowlists and quota
+- **Client settings** — Administrators can export OpenCode and Claude Code JSON for each edition. Keep the output private because it includes the full key.
 - **Model aliases** — map the names your downstream uses onto the real models
 - **Model centre** — every usable model on one page: context, max output, thinking tiers
 - **Image / video studio** — two studios inside the model centre: pick a model, write a prompt (optionally let a chat model optimise it first), then generate images or submit video tasks and poll their progress; spends real credits, admin only
@@ -183,6 +191,15 @@ bash <(curl -fsSL https://raw.githubusercontent.com/ithtelab/workbuddy-manager/m
 Then open `http://<your-server>:7864`; the initial admin password is printed in the first
 startup log.
 
+**Desktop account switching is off by default.** The Accounts page hides the controls
+and warnings until you opt in. Existing desktop paths and container mounts still work.
+If you relied on automatic detection, run `bash deploy/enable-desktop-switch.sh` from
+the project directory on the desktop host. Check the manager's read/write access to
+the desktop auth directory, then restart the service or recreate the Compose container.
+Add `--disable` to turn switching off. On Windows, use the installer checkbox or set
+`WB_DESKTOP_CONFIG_DIR` to the desktop user's profile directory in `.env` for 5.13.1+
+or `WB_DESKTOP_AUTH_DIR` to the legacy auth directory. Restart the manager after changes.
+
 > The upstream source ships inside the release package, so a fresh install just works.
 > Reverse proxy / HTTPS, port hardening, Windows (no Docker) and local development are
 > covered in the [deployment guide](deploy/README.md) and
@@ -240,7 +257,7 @@ Admin API details are available at `/docs` (Swagger UI) when enabled.
 
 ## Security
 
-- Keys are shown once and stored as hashes; account credentials never reach the browser
+- Keys are checked by hash and hidden by default. The panel logs key creation, revealing a key from the list and generating client settings. Account lists omit sign-in credentials.
 - Inbound IP allow / deny lists (CIDR) plus per-key IP and model allowlists
 - Every sensitive action is audited (who, when, what)
 - One-click updates verify the published SHA-256 and file size before installing
@@ -333,9 +350,8 @@ release notes, and creates a Release with the archives attached.
 - [**LINUX DO**](https://linux.do) — the community where this project is published and discussed
 - [**linux-do/cdk**](https://github.com/linux-do/cdk) (MIT) — design tokens and floating
   dock component; this project's UI follows its visual language
-- [**Sliverkiss/workbuddy2api**](https://github.com/Sliverkiss/workbuddy2api) — the account
-  pool and OpenAI-compatible proxy underneath (MIT; its source is distributed with
-  this project's releases)
+- **Sliverkiss/workbuddy2api** — the original account pool and OpenAI-compatible proxy.
+  Our releases include the paired server source with the original copyright notice and MIT license.
 - [**lbjlaq/Antigravity-Manager**](https://github.com/lbjlaq/Antigravity-Manager) — feature
   reference for the console
 
