@@ -171,6 +171,8 @@ class DailyCreditQuotaTest(unittest.TestCase):
             side_effect=lambda name, i: {'account': {'uid': files[i][name]}}))
         credits = self.enterContext(mock.patch.object(accounts.creditsvc, 'get_credits',
             new_callable=mock.AsyncMock, return_value=(True, 4.25, '', True, 1, [])))
+        poolbalance.invalidate()
+        self.addCleanup(poolbalance.invalidate)
         self.enterContext(mock.patch.object(poolbalance, '_cached', None))
         self.enterContext(mock.patch.object(poolbalance, '_cached_at', 0))
         return groups, credits
@@ -213,6 +215,27 @@ class DailyCreditQuotaTest(unittest.TestCase):
         with self.subTest(reason='timeout'):
             credits.side_effect = TimeoutError
             assert_unavailable()
+
+    def test_partial_pool_requires_opt_in_and_read_permission(self):
+        headers = {'Authorization': 'Bearer ' + self.key()['key']}
+        _, lookup = self.pool_fixture()
+        path = '/v1/pool-balance'
+        async def partial(auth, **kwargs):
+            if auth['uid'] == '1':
+                return False, None, 'do-not-expose', False, None, []
+            return True, 4.25, '', True, 5, []
+        lookup.side_effect = partial
+        self.assertEqual(self.client.get(path, headers=headers).status_code, 503)
+        response = self.client.get(path+'?partial=true', headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {'remaining': 8.5, 'unit': '积分', 'partial': True,
+                                          'covered': 2, 'total': 3, 'incomplete_groups': 0})
+        self.assertEqual(self.client.get(path+'?partial=true').status_code, 401)
+        self.assertEqual(self.client.get(path, headers=headers).status_code, 503)
+        poolbalance.invalidate()
+        lookup.side_effect = None
+        lookup.return_value = (False, None, '', False, None, [])
+        self.assertEqual(self.client.get(path+'?partial=true', headers=headers).status_code, 503)
 
     def test_unlimited_still_tracks_and_key_removal_clears_day(self):
         key = self.key(daily_quota_credit=0)

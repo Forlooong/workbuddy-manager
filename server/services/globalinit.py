@@ -103,7 +103,7 @@ async def init_account(
         if refresh_credits and uid:
             try:
                 ok_c, val_c, _, _, _, _ = await creditsvc.get_credits(
-                    auth, force=True, nickname=nickname,
+                    dict(auth, _credit_source='init'), force=True, nickname=nickname,
                 )
                 if ok_c:
                     credits_value = val_c
@@ -236,7 +236,7 @@ async def init_accounts(
             async with sem:
                 try:
                     ok_c, val_c, _, _, _, _ = await creditsvc.get_credits(
-                        auth, force=True, nickname=str(item.get('nickname') or ''),
+                        dict(auth, _credit_source='init'), force=True, nickname=str(item.get('nickname') or ''),
                     )
                     if ok_c:
                         item['credits'] = val_c

@@ -1723,7 +1723,7 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
         # 列表里的「今日已签到」随之变化（issue #444 的缓存要立刻作废）。
         _invalidate_account_cache(group)
         _, credits, _, _, _, expiries = await creditsvc.get_credits(
-            payload, nickname=nickname,
+            dict(payload, _credit_source='checkin'), nickname=nickname,
         )
 
     return {
@@ -1754,7 +1754,8 @@ async def account_credits(
     raw = _load(filename, base_dir)
     acct = raw.get('account') or {}
     ok, value, message, cached, age, expiries = await creditsvc.get_credits(
-        _auth_dict(raw, base_dir), force=force, nickname=str(acct.get('nickname') or ''),
+        dict(_auth_dict(raw, base_dir), _credit_source='verify' if force else 'panel', _strict_credits=True),
+        force=force, nickname=str(acct.get('nickname') or ''),
     )
     return {
         'ok': ok,
@@ -1857,13 +1858,14 @@ async def refresh_all_credits(
     force: bool = True,
     upstream_id: int | None = Query(None),
     file: str | None = Query(None, description='只刷新这一个账号文件（issue #432）'),
+    dashboard: bool = False,
     user: dict = Depends(security.current_user),
 ) -> dict:
     """并发查询所有账号的积分，返回 {uid: credits} 与每条是否来自缓存。
 
     上游 /status 的 credits 只在它定时任务时更新，可能滞后数小时；
     本接口直接向腾讯查询。force=true（默认）用于「刷新积分」按钮，
-    强制绕过 60 秒缓存；force=false 用于页面加载，命中缓存时不重复请求腾讯。
+    对可查询账号绕过缓存。force=false 优先复用同一范围内五分钟以内的已验证快照。
     无论哪种，都回传 cached / cache_age，前端据此标注「实时 / 缓存」。
 
     ## 权限（issue #56）
@@ -1875,17 +1877,20 @@ async def refresh_all_credits(
     可能滞后数小时、也可能还是 0，用户看到的就是「积分不对 / 有两个显示 0」。
 
     `force=true`（显式点「刷新积分」）仍然只有管理员能调：它会**强制**绕过
-    缓存、对所有账号发起一次真实查询，属于「主动触发外部调用」的动作，
+    缓存、对未暂停的账号发起真实查询，属于「主动触发外部调用」的动作，
     不该由只读账号驱动。
     """
     if force and str(user.get('role') or '') != 'admin':
         raise HTTPException(status_code=403, detail='刷新积分需要管理员权限')
 
-    return await query_account_credits(upstream_id, force=force, file=file)
+    single = isinstance(file, str) and bool(file.strip())
+    source = ('verify' if single else 'batch') if force else ('dashboard' if dashboard is True else 'panel')
+    return await query_account_credits(upstream_id, force=force, file=file, source=source)
 
 
 async def query_account_credits(upstream_id: int | None, *, force: bool = False,
-                                file: str | None = None) -> dict:
+                                file: str | None = None, source: str = 'pool',
+                                budget: float = 42.0) -> dict:
     """Shared balance reader. The calling route enforces permissions before entry."""
     base_dir = _require_dir(_group(upstream_id))
     accounts = wb2api.list_auth_accounts(base_dir)
@@ -1901,6 +1906,8 @@ async def query_account_credits(upstream_id: int | None, *, force: bool = False,
                   or _export_account_name(Path(str(a.get('file') or ''))) == wanted]
         if not picked:
             raise HTTPException(status_code=404, detail='账号不存在（可能已被删除或不在该分组）')
+        if len(picked) != 1:
+            raise HTTPException(status_code=409, detail='账号名称不唯一，请刷新列表后重试')
         accounts = picked
     # 扇出上限（issue #161）：本接口对**全部账号**并发，而它们共用同一个 httpx
     # 连接池（借用语义见 config.http_client）。不设上限时账号一多就把池占满，
@@ -1924,12 +1931,29 @@ async def query_account_credits(upstream_id: int | None, *, force: bool = False,
             if not auth['uid'] or str(auth['uid']) != acc['uid']:
                 # 排队期间文件可能已替换，不能把新账号的余额返回给旧的列表项。
                 return acc['uid'], False, None, '账号信息缺失或已变更，请刷新列表', False, None, []
+            auth['_credit_source'] = 'pool' if source == 'partial_pool' else source
+            auth['_strict_credits'] = True
             ok, value, message, cached, age, expiries = await creditsvc.get_credits(
                 auth, force=force, nickname=str(acc.get('nickname') or ''),
             )
         return acc['uid'], ok, value if ok else None, message, cached, age, expiries
 
-    results = await asyncio.gather(*(one(a) for a in accounts)) if accounts else []
+    if source == 'partial_pool':
+        # Keep already verified rows if one account times out or returns a malformed file.
+        # Include queue time in the deadline. Preserve completed accounts on timeout.
+        end = asyncio.get_running_loop().time() + max(0.0, budget)
+
+        async def bounded(acc):
+            try:
+                left = end - asyncio.get_running_loop().time()
+                if left > 0:
+                    return await asyncio.wait_for(one(acc), left)
+            except Exception:
+                pass
+            return acc['uid'], False, None, '余额未知', False, None, []
+        results = await asyncio.gather(*(bounded(a) for a in accounts))
+    else:
+        results = await asyncio.gather(*(one(a) for a in accounts)) if accounts else []
 
     credits_map: dict[str, int | float | None] = {}
     meta: dict[str, dict] = {}
@@ -1996,6 +2020,8 @@ def _checkin_block_reason(acc: dict, *, single: bool = False) -> str:
     if accountrisk.is_risk_pause(acc):
         return '账号已保护性暂停，请先检查账号预警'
     paused_only = acc.get('disabled_by_panel') and acc.get('invalid_reason_code') == 'panel_disabled'
+    if acc.get('session_review') or acc.get('session_restricted'):
+        return '账号受限或待核验，已跳过签到'
     if acc.get('needs_relogin') or (acc.get('invalid_reason') and not paused_only):
         return '账号登录态已失效，请重新登录后再签到'
     if acc.get('is_expired'):
@@ -2747,7 +2773,7 @@ async def probe_models(body: dict = Body(...),
     return {'results': results, 'summary': summary, 'requests': len(results)}
 
 
-async def _refresh_one_token(filename: str, base_dir: Path) -> dict:
+async def _refresh_one_token(filename: str, base_dir: Path, *, batch: bool = False) -> dict:
     """刷新单个账号的 accessToken 并原子写回（**不含上游重载**）。
 
     单账号端点与「一键刷新令牌」批量端点共用这一份实现——协议本身、错误文案、
@@ -2778,6 +2804,11 @@ async def _refresh_one_token(filename: str, base_dir: Path) -> dict:
                      else filename + '.disabled')
         if (base_dir / alternate).exists():
             filename = alternate
+    hold = creditsvc.hold_kinds().get(uid)
+    if hold == 'restricted' or (batch and hold):
+        return {'ok': False, 'message': '账号保护中，续期已跳过', 'nickname': nickname,
+                'uid': uid, 'expires_at': None}
+    payload['_renew_source'] = 'batch_renew' if batch else 'renew'
     ok, message, fields = await renew.refresh_and_save(filename, base_dir, payload)
     if not ok:
         return {'ok': False, 'message': message, 'nickname': nickname,
@@ -2863,7 +2894,10 @@ async def refresh_all_tokens(upstream_id: int | None = Query(None),
     async def one(acc: dict) -> dict:
         filename = acc['file']
         async with sem:
-            r = await _refresh_one_token(filename, base_dir)
+            if str(acc.get('uid')) in creditsvc.held_since():
+                return {'file': filename, 'nickname': '', 'uid': str(acc.get('uid')),
+                        'ok': False, 'message': '登录告警保护中，批量续期已跳过'}
+            r = await _refresh_one_token(filename, base_dir, batch=True)
         return {
             'file': filename,
             'nickname': r['nickname'] or str(acc.get('nickname') or ''),
@@ -3895,7 +3929,7 @@ async def account_full_pause(filename: str, body: dict = Body(...),
         creditsvc.invalidate(uid)
         _invalidate_account_cache(group)
         from . import poolbalance
-        poolbalance._cached_at = 0.0
+        poolbalance.invalidate()
     security.audit(user, 'account.full_pause', '', f'paused={value}')
     return {'ok': True, 'paused': value}
 

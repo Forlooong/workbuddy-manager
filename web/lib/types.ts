@@ -120,6 +120,9 @@ export interface Account {
    * 而不是一个看起来正常的余额。重登、刷新令牌或积分查询成功后自动清除。
    */
   needs_relogin?: boolean;
+  session_review?: boolean;
+  session_restricted?: boolean;
+  billing_events?: Array<{at: number; source: string; kind: string; http?: number; code?: string}>;
   /**
    * 本面板**主动临时停用**（issue #21）——文件名带 `.disabled` 后缀，
    * 上游的 `workbuddy*.json` glob 因此不再匹配它、不加载该账号。

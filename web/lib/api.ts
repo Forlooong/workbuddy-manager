@@ -462,7 +462,7 @@ export const accountApi = {
        upstreamId == null ? undefined : {upstream_id: upstreamId}),
   /** 并发刷新所有账号的实时积分 */
   /** 查询全部账号积分；force=false 时 60 秒内命中服务端缓存 */
-  refreshCredits: (force = true, upstreamId?: number | null, file?: string) =>
+  refreshCredits: (force = true, upstreamId?: number | null, file?: string, dashboard = false) =>
     post<{
       total: number;
       succeeded: number;
@@ -470,6 +470,7 @@ export const accountApi = {
       meta: Record<string, CreditsMeta>;
       failed: string[];
     }>('/api/accounts/refresh-credits?force=' + (force ? 'true' : 'false')
+       + (dashboard ? '&dashboard=true' : '')
        + (upstreamId == null ? '' : `&upstream_id=${encodeURIComponent(String(upstreamId))}`)
        // 单账号刷新（issue #432）：给了文件名就只刷这一个号
        + (file ? `&file=${encodeURIComponent(file)}` : '')),

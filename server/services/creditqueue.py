@@ -235,7 +235,7 @@ def note_manual_change(group: dict, uid: str, disabled: bool) -> None:
 
 def _available(account: dict) -> bool:
     return (account['in_pool'] and not any(account.get(field) for field in (
-        'disabled', 'disabled_by_panel', 'cooling', 'needs_relogin',
+        'disabled', 'disabled_by_panel', 'cooling', 'needs_relogin', 'session_review', 'session_restricted',
         'is_expired', 'invalid_reason', 'cool_remaining_sec'))
         and not (account.get('refresh_risk') or {}).get('paused')
         and not accountrisk.is_risk_pause(account))
@@ -376,6 +376,7 @@ class _Round:
                     or auth['expires_at'] and auth['expires_at'] <= time.time()):
                 raise ValueError('changed')
             auth['_strict_credits'] = True
+            auth['_credit_source'] = 'queue'
             ok, value, _, cached, *_ = await credits.get_credits(
                 auth, force=True, nickname=auth['nickname'])
             if ok is True and not cached and _valid_balance(value):

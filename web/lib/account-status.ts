@@ -41,6 +41,7 @@ export type AvailabilityTier =
   | 'manualDisabled'
   /** 积分查询或刷新令牌连续收到认证拒绝，积分快照不可信 */
   | 'needsRelogin'
+  | 'sessionReview'
   | 'riskPaused'
   | 'expired'
   /** 本次读不到上游状态，运行时字段全部未知（`upstream.connected !== true`） */
@@ -87,8 +88,8 @@ export function mergePoolStatus(
       in_pool: true,
       poolUnknown: false,
       healthy: typeof p.healthy === 'boolean' ? p.healthy : null,
-      disabled: typeof p.disabled === 'boolean' ? p.disabled : null,
-      disabled_reason: typeof p.disabled_reason === 'string' ? p.disabled_reason : '',
+      disabled: p.disabled_reason === 'manager:needs_relogin' ? false : typeof p.disabled === 'boolean' ? p.disabled : null,
+      disabled_reason: typeof p.disabled_reason === 'string' && p.disabled_reason !== 'manager:needs_relogin' ? p.disabled_reason : '',
       // 上游的手动停用状态位（issue #45）。取的是**这份快照**的值——用户点了
       // 停用后状态位由上游持有，本页靠心跳拿到新值；不取的话徽章要等下次整页
       // 刷新才更新，点了按钮看着没反应。
@@ -209,6 +210,7 @@ export function availabilityGroup(tier: AvailabilityTier): AvailabilityGroup {
     case 'expired':
     case 'neverSucceeded':
     case 'notLoaded':
+    case 'sessionReview':
     case 'needsRelogin':
     case 'unknown':
       return 'attention';
@@ -240,7 +242,7 @@ export function isFullyPaused(a: Account): boolean {
 }
 
 export function canCheckin(a: Account, mode: 'single' | 'batch'): boolean {
-  if (isFullyPaused(a)) return false;
+  if (isFullyPaused(a) || a.session_review || a.session_restricted) return false;
   if (a.checkin_supported === false || a.disabled || a.needs_relogin || a.is_expired) return false;
   if (mode === 'single' && !String(a.uid ?? '').trim()) return false;
   if (a.refresh_risk?.needs_review || (a.refresh_risk?.until ?? 0) * 1000 > Date.now()) return false;
@@ -258,7 +260,9 @@ export function availabilityOf(a: Account): AvailabilityTier {
   if (a.disabled_by_panel) return 'disabledByPanel';
   // 明确被上游限制使用时，重新扫码和手动启用都无法恢复。旧登录标记和手动
   // 停用位可能同时存在，不能让它们遮住限制原因或把该账号送进重登队列。
+  if (a.session_restricted) return 'disabled';
   if (!isAccountBanned(a)) {
+    if (a.session_review) return 'sessionReview';
     if (a.needs_relogin === true) return 'needsRelogin';
     if (a.manual_disabled === true) return 'manualDisabled';
   }
@@ -285,6 +289,7 @@ export function availabilityOf(a: Account): AvailabilityTier {
  */
 /** 11140 也用于模型限流；只按封禁语义判断，不能只看错误码。 */
 export function isAccountBanned(a?: Account): boolean {
+  if (a?.session_restricted) return true;
   const reason = String(a?.disabled_reason || '');
   if (a?.disabled !== true || /11128|11-128|channel check|渠道校验/i.test(reason)) return false;
   return /账号存在异常行为|已被限制使用/.test(reason)
@@ -303,7 +308,7 @@ const LONG_IDLE_MS = 7 * 24 * 60 * 60 * 1000;
  * 的提示。`needs_relogin` / 禁用 / 冷却 / 未加载等状态已经有更明确的徽章，这里不重复。
  */
 export function isLongIdle(a: Account): boolean {
-  if (a.needs_relogin === true || a.disabled === true || a.manual_disabled === true
+  if (a.session_review || a.session_restricted || a.needs_relogin === true || a.disabled === true || a.manual_disabled === true
       || a.cooling === true || a.is_expired === true || a.in_pool === false) {
     return false;
   }
@@ -326,10 +331,10 @@ export function disabledReasonText(a: Account): string {
 
 /** 账号状态和积分独立刷新。认证失效后，之前成功查到的余额也必须作废。 */
 export function accountBalance(
-  a: Pick<Account, 'uid' | 'credits' | 'needs_relogin'>,
+  a: Pick<Account, 'uid' | 'credits' | 'needs_relogin' | 'session_review' | 'session_restricted'>,
   live: Record<string, number>,
 ) {
-  return a.needs_relogin ? null : live[a.uid] ?? a.credits;
+  return a.needs_relogin || a.session_review || a.session_restricted ? null : live[a.uid] ?? a.credits;
 }
 
 /** 同一 uid 跨组只算一次；任一组可用时，其余额归入可用部分。 */
@@ -368,6 +373,8 @@ export function availabilityLabelKey(tier: AvailabilityTier, a?: Account): strin
       return 'accounts.badgeDisabledByPanel';
     case 'manualDisabled':
       return 'accounts.badgeManualDisabled';
+    case 'sessionReview':
+      return 'accounts.badgeReview';
     case 'needsRelogin':
       return 'accounts.badgeNeedsRelogin';
     case 'riskPaused':
@@ -405,6 +412,8 @@ export function availabilityTitleKey(tier: AvailabilityTier, a?: Account): strin
       return 'accounts.badgeDisabledByPanelTitle';
     case 'manualDisabled':
       return 'accounts.badgeManualDisabledTitle';
+    case 'sessionReview':
+      return 'accounts.badgeReviewTitle';
     case 'needsRelogin':
       return 'accounts.badgeNeedsReloginTitle';
     case 'riskPaused':
@@ -433,6 +442,7 @@ export function availabilityClass(tier: AvailabilityTier): string {
     case 'unknown':
       return 'text-muted-foreground';
     case 'cooling':
+    case 'sessionReview':
     case 'riskPaused':
       return 'text-amber-600 dark:text-amber-400';
     case 'neverSucceeded':

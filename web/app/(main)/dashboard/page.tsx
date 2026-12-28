@@ -189,7 +189,7 @@ async function loadGroupCredits(): Promise<CreditsResponse> {
   const {items} = await upstreamsApi.list();
   const targets = accountGroups(items ?? []);
   const settled = await Promise.allSettled(
-    targets.map((g) => accountApi.refreshCredits(false, g.id ?? null)),
+    targets.map((g) => accountApi.refreshCredits(false, g.id ?? null, undefined, true)),
   );
   const ok = settled
     .filter((r): r is PromiseFulfilledResult<CreditsResponse> => r.status === 'fulfilled')
@@ -337,9 +337,9 @@ export default function DashboardPage() {
   // 否则骨架会每 30 秒闪一次，用户以为页面在抽风。
   useHeartbeat(() => {
     reload();
-    creditsState.reload();
     flowState.reload();
   }, 30000);
+  useHeartbeat(() => { creditsState.reload(); }, 300000);
 
   /** 有字段没刷新成功。此时至少还有一份数据在，用顶部提示如实说明，不清空内容 */
   const partialFailed = Object.keys(errors).length > 0
@@ -380,12 +380,12 @@ export default function DashboardPage() {
   /** 同档可能有不同处理办法，例如「账号被封禁」和「已禁用」不能共用一条提示。 */
   const {availability, statusBadges} = useMemo(() => {
     const counts: Record<AvailabilityTier, number> = {
-      disabled: 0, disabledByPanel: 0, manualDisabled: 0, needsRelogin: 0, riskPaused: 0,
+      disabled: 0, disabledByPanel: 0, manualDisabled: 0, needsRelogin: 0, sessionReview: 0, riskPaused: 0,
       expired: 0, unknown: 0, cooling: 0,
       neverSucceeded: 0, notLoaded: 0, online: 0,
     };
     const order: AvailabilityTier[] = [
-      'online', 'notLoaded', 'cooling', 'neverSucceeded', 'needsRelogin', 'disabled',
+      'online', 'notLoaded', 'cooling', 'neverSucceeded', 'sessionReview', 'needsRelogin', 'disabled',
       'riskPaused', 'expired', 'unknown', 'manualDisabled', 'disabledByPanel',
     ];
     const badges = new Map<string, {tier: AvailabilityTier; label: string; title: string | null; count: number}>();
@@ -420,14 +420,14 @@ export default function DashboardPage() {
    */
   const unusable = availability.notLoaded + availability.disabled
     + availability.neverSucceeded + availability.cooling
-    + availability.needsRelogin + availability.riskPaused;
+    + availability.sessionReview + availability.needsRelogin + availability.riskPaused;
 
   // 「需重登」的 JWT 往往还没过期，但账号实际已不可用：不能算进有效账号，
   // 否则卡片会显示「全部正常」而同一页快照标着「需重登」。
   const valid = scoped.filter(
-    (a) => a.expires_at > 0 && !a.is_expired && !a.needs_relogin,
+    (a) => a.expires_at > 0 && !a.is_expired && !a.needs_relogin && !a.session_review && !a.session_restricted,
   ).length;
-  const unknownExpiry = scoped.filter((a) => !(a.expires_at > 0) && !a.needs_relogin).length;
+  const unknownExpiry = scoped.filter((a) => !(a.expires_at > 0) && !a.needs_relogin && !a.session_review && !a.session_restricted).length;
   const abnormal = scoped.length - valid - unknownExpiry;
   const validTone = unusable || abnormal ? 'warning' : unknownExpiry || availability.unknown ? 'neutral' : 'success';
   const expiring = scoped.filter((a) => a.remain_seconds > 0 && a.remain_seconds < 3600).length;
@@ -634,6 +634,9 @@ export default function DashboardPage() {
                   <span className="text-xs font-medium tracking-normal text-muted-foreground">
                     {t('dashboard.unavailableCredits')}: {creditTotals.known ? fmtNumber(creditTotals.unavailable) : '—'}
                   </span>
+                  {creditTotals.known > 0 && scoped.some((a) => creditsMeta[a.uid]?.cached && accountBalance(a, liveCredits) != null) && (
+                    <span className="text-xs text-muted-foreground">{t('accounts.snapshotWindow')}</span>
+                  )}
                   {creditTotals.unknown > 0 && (
                     <span className="text-[11px] font-normal tracking-normal text-muted-foreground">
                       {t('dashboard.creditsUnknown', {n: creditTotals.unknown})}

@@ -415,6 +415,8 @@ export default function AccountsPage() {
         ),
       );
       setCreditsMeta(r.meta ?? {});
+      await reloadAll();
+      if (generation !== creditsGeneration.current) return;
       if (r.failed.length === 0) {
         notify.ok(t('accounts.creditsRefreshed'), t('accounts.creditsRefreshedDetail', {ok: r.succeeded, total: r.total}));
       } else {
@@ -425,7 +427,7 @@ export default function AccountsPage() {
     } finally {
       if (generation === creditsGeneration.current) setCreditsBusy(false);
     }
-  }, [groupId, t]);
+  }, [groupId, t, reloadAll]);
 
   /** 只刷新单个账号的积分（issue #432）：账号多时不必把整池都打一遍上游 */
   const refreshOneCredits = useCallback(async (file: string) => {
@@ -437,8 +439,14 @@ export default function AccountsPage() {
       const num = Object.fromEntries(
         Object.entries(r.credits).filter(([, v]) => typeof v === 'number') as [string, number][],
       );
-      setLiveCredits((prev) => ({...prev, ...num}));
+      setLiveCredits((prev) => {
+        const next = {...prev};
+        for (const uid of Object.keys(r.credits)) delete next[uid];
+        return {...next, ...num};
+      });
       setCreditsMeta((prev) => ({...prev, ...(r.meta ?? {})}));
+      await reloadAll();
+      if (generation !== creditsGeneration.current) return;
       if (r.failed.length === 0) {
         notify.ok(t('accounts.creditsRefreshed'), t('accounts.creditsRefreshedDetail',
           {ok: r.succeeded, total: r.total}));
@@ -451,7 +459,7 @@ export default function AccountsPage() {
     } finally {
       if (generation === creditsGeneration.current) setCreditsBusy(false);
     }
-  }, [groupId, t]);
+  }, [groupId, t, reloadAll]);
 
   /** 一键刷新所有账号的 accessToken（真的续期，末尾只重载一次上游） */
   const [refreshTokensBusy, setRefreshTokensBusy] = useState(false);
@@ -1045,6 +1053,26 @@ export default function AccountsPage() {
    *  判定，两页因此不会对同一个账号给出不同说法（此前首页只看 Token 有效期，
    *  于是同一个账号首页说「在线」、这里说「未加载」）。
    *  这里只负责「怎么画」，不再自行判断。 */
+  function renderBillingHistory(a: Account) {
+    const events = a.billing_events ?? [];
+    if (!events.length) return null;
+    return (
+      <details className="mt-1 max-w-64 whitespace-normal text-xs text-muted-foreground">
+        <summary className="cursor-pointer hover:text-foreground">
+          {t('accounts.diagnostic')} · {t(`accounts.outcomes.${events[events.length - 1].kind}`)}
+        </summary>
+        <ul className="mt-1 space-y-1">
+          {[...events].reverse().map((e, i) => (
+            <li key={i} className="border-l pl-2">
+              <time>{fmtDateTime(e.at)}</time> · {t(`accounts.sources.${e.source}`)}
+              <div>{[t(`accounts.outcomes.${e.kind}`), e.http && 'HTTP ' + e.http, e.code].filter(Boolean).join(' · ')}</div>
+            </li>
+          ))}
+        </ul>
+      </details>
+    );
+  }
+
   function renderStatus(a: Account) {
     if (isFullyPaused(a)) return (
       <Badge variant="secondary" className="rounded-full text-amber-700 dark:text-amber-400">
@@ -1094,6 +1122,10 @@ export default function AccountsPage() {
           {label}
         </Badge>
       );
+    }
+    if (tier === 'sessionReview') {
+      return <Badge variant="secondary" className="rounded-full text-amber-700 dark:text-amber-400"
+        title={t('accounts.badgeReviewTitle')}>{label}</Badge>;
     }
     if (tier === 'needsRelogin') {
       // 先刷新令牌，确认授权失效再重新扫码。明确的账号限制另有提示。
@@ -1282,6 +1314,9 @@ export default function AccountsPage() {
   function renderCredits(a: Account) {
     // 「需重登」优先于任何余额：实时值可能是失效前查到的旧数，单账号刷新失败
     // 时也不会被删掉；继续展示数字会让人以为账号还能用（2026-11-28 审查）。
+    if (a.session_review || a.session_restricted) {
+      return <span className="text-xs text-muted-foreground">—</span>;
+    }
     if (a.needs_relogin) {
       if (availabilityOf(a) !== 'needsRelogin') {
         return <span className="text-xs text-muted-foreground">—</span>;
@@ -1577,7 +1612,7 @@ export default function AccountsPage() {
             <Sparkles className="h-3.5 w-3.5" />
           </Button>
         )}
-        {(!off || viaBit) && (
+        {(!off || viaBit) && !a.session_restricted && (
           <>
             <Button variant="ghost" size="icon" className="h-7 w-7 rounded-md" title={t('accounts.test')} disabled={busy}
               onClick={() => run(a.file, () => accountApi.test(a.file, groupId),
@@ -1591,10 +1626,12 @@ export default function AccountsPage() {
             </Button>
             {/* 单号刷新积分（issue #432）：账号多时只想更新这一个号的余额，
                 不必为它把整池都打一遍上游。 */}
-            <Button variant="ghost" size="icon" className="h-7 w-7 rounded-md"
-              title={t('accounts.refreshOneCredits')} disabled={busy}
+            <Button variant={a.session_review || a.needs_relogin ? 'outline' : 'ghost'}
+              size="sm" className="h-7 gap-1 rounded-md px-2 text-xs"
+              title={t('accounts.refreshOneCredits')} disabled={busy || creditsBusy}
               onClick={() => void refreshOneCredits(a.file)}>
               <Coins className="h-3.5 w-3.5" />
+              {(a.session_review || a.needs_relogin) && t('accounts.verifyBalance')}
             </Button>
           </>
         )}
@@ -2253,6 +2290,7 @@ export default function AccountsPage() {
                   {renderModelLimit(a)}
                 </div>
               </div>
+              {renderBillingHistory(a)}
 
               {/* 封禁原因直接铺出来：移动端没有 hover，title 提示不可见（用户实测反馈）。
                   管理员额外给出解禁出路 —— 与桌面端徽章的悬停提示同一套文案。 */}
@@ -2373,6 +2411,7 @@ export default function AccountsPage() {
                     {renderSkipTasksBadge(a)}
                     {renderStatus(a)}
                   </div>
+                  {renderBillingHistory(a)}
                   {/* 状态与模型受限入口分行显示，详情点击展开。 */}
                   {renderModelLimit(a) && (
                     <div className="mt-1 max-w-full">{renderModelLimit(a)}</div>

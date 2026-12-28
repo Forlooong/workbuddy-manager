@@ -1,6 +1,6 @@
 """登录态失效标记（issue #490）。
 
-判定要克制：只认明确的 401 / 12153、连续两次才置位、临时失败不动标记、
+网关拒绝只触发核验，明确的会话拒绝需独立确认两次。临时失败不动标记，
 查询成功或重登成功立即清除。列表侧把它变成布尔字段 `needs_relogin` 并把积分
 快照置空 —— 旧快照会让用户以为账号还能用。
 """
@@ -109,7 +109,8 @@ class SessionDeadTest(_IsolatedDb):
     def test_bad_timestamps_do_not_report_permanent_failure(self) -> None:
         now = time.time()
         credits._save_session_dead({'future': now + 8 * 86400, 'bad': 'inf', 'legacy': now})
-        self.assertEqual({'legacy': now}, credits.session_dead_since())
+        self.assertEqual({'legacy': now}, credits.held_since())
+        self.assertEqual({}, credits.session_dead_since())
 
     def test_billing_session_error_code_also_requires_two_confirmations(self) -> None:
         # 上游的 HTTP 401 响应带业务信封时，fetch_credits 返回业务码。
@@ -175,22 +176,24 @@ class SessionDeadTest(_IsolatedDb):
         self._fetch_401(auth)
         self.assertEqual(set(), credits.session_dead_uids())
 
-    def test_unexpired_token_401_still_marks(self) -> None:
+    def test_unexpired_token_gateway_401_only_holds(self) -> None:
         auth = {'uid': 'u-live', 'access_token': 'at',
                 'expires_at': int(time.time()) + 3600}
         self._fetch_401(auth)
         self._fetch_401(auth)
-        self.assertEqual({'u-live'}, credits.session_dead_uids())
+        self.assertEqual({'u-live': 'gateway'}, credits.hold_kinds())
+        self.assertEqual(set(), credits.session_dead_uids())
 
-    def test_missing_expiry_keeps_old_rule(self) -> None:
-        """解不出到期时间就不臆测过期：仍按连续 401 计数。"""
+    def test_missing_expiry_gateway_401_only_holds(self) -> None:
+        """解不出到期时间时仍保留网关待核验状态。"""
         auth = {'uid': 'u-noexp', 'access_token': 'at'}
         self._fetch_401(auth)
         self._fetch_401(auth)
-        self.assertEqual({'u-noexp'}, credits.session_dead_uids())
+        self.assertEqual({'u-noexp': 'gateway'}, credits.hold_kinds())
+        self.assertEqual(set(), credits.session_dead_uids())
 
     def test_refreshed_token_counts_again(self) -> None:
-        """过期期间不计数；换成未过期的新令牌后 401 仍能正常置位。"""
+        """过期期间不计数，后续未过期令牌只触发核验。"""
         auth = {'uid': 'u-ref', 'access_token': 'old',
                 'expires_at': int(time.time()) - 60}
         self._fetch_401(auth)
@@ -199,7 +202,8 @@ class SessionDeadTest(_IsolatedDb):
         auth.update(access_token='new', expires_at=int(time.time()) + 3600)
         self._fetch_401(auth)
         self._fetch_401(auth)
-        self.assertEqual({'u-ref'}, credits.session_dead_uids())
+        self.assertEqual({'u-ref': 'gateway'}, credits.hold_kinds())
+        self.assertEqual(set(), credits.session_dead_uids())
 
     def test_successful_query_clears_mark(self) -> None:
         credits.note_session_failure('u-ok')
@@ -245,8 +249,10 @@ class SessionDeadTest(_IsolatedDb):
         with mock.patch.object(credits.tencent, 'fetch_credits', delayed):
             asyncio.run(scenario())
         self.assertEqual(set(), credits.session_dead_uids())
+        self.assertEqual(credits.hold_kinds(), {'busy': 'gateway'})
         credits.note_session_failure('busy')
-        self.assertEqual({'busy'}, credits.session_dead_uids())
+        self.assertEqual({'busy': 'gateway'}, credits.hold_kinds())
+        self.assertEqual(set(), credits.session_dead_uids())
 
     def test_mark_changes_invalidate_list_cache(self) -> None:
         """标记置位/清除后，列表侧 30 秒缓存必须立刻失效。"""

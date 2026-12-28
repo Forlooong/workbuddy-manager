@@ -51,6 +51,7 @@ import time
 from pathlib import Path
 
 from .. import config, db, upstreamsvc
+from ..custom import billing_observation
 from . import accountrisk, credits as creditsvc
 from . import taskpacing
 from . import tencent, wb2api
@@ -106,19 +107,25 @@ _inflight: dict[tuple[asyncio.AbstractEventLoop, Path], tuple[dict, asyncio.Task
 
 async def _refresh_and_write(filename: str, base_dir: Path | None, auth: dict) -> _RefreshResult:
     uid = str(auth.get('uid') or '')
+    source = auth.get('_renew_source', 'renew')
     try:
-        ok, message, fields = await tencent.refresh_token(auth)
+        with billing_observation.capture() as event:
+            ok, message, fields = await tencent.refresh_token(auth)
     except Exception as exc:  # 单个请求异常不能中断整批
         return False, f'刷新失败（{type(exc).__name__}），请稍后再试', {}
     if not ok:
-        if fields.get('session_rejected'):
-            # 刷新的凭证被拒绝也要记一次，普通 401、429 和网络错误不计。
-            # 若等待响应期间已重登，不把旧账号的失败记到新的登录态上。
-            try:
-                if tencent.same_credentials(wb2api.read_account_file(filename, base_dir), auth):
+        try:
+            if tencent.same_credentials(wb2api.read_account_file(filename, base_dir), auth):
+                kind = ('session' if fields.get('session_rejected') else
+                        billing_observation.failure(event, message, renewal=True))
+                if kind == 'session':
                     creditsvc.note_session_failure(uid)
-            except (OSError, ValueError):
-                pass
+                elif kind in ('gateway', 'restricted'):
+                    creditsvc.note_session_failure(uid, kind)
+                if event.get('http') or kind != 'invalid':
+                    billing_observation.remember(uid, source, kind, event)
+        except (OSError, ValueError):
+            pass
         return False, message, {}
 
     # 请求在锁外，锁内比较原凭证再合并写回。先保存轮换后的令牌，再通知预警服务。
@@ -126,7 +133,9 @@ async def _refresh_and_write(filename: str, base_dir: Path | None, auth: dict) -
         tencent.update_auth_tokens(filename, fields, base_dir, expected=auth)
     except (ValueError, OSError) as exc:
         return False, f'{message}，但写入账号文件失败：{err_text(exc)}（有效期未保存）', {}
+    billing_observation.remember(uid, source, 'recovered', event, was_held=uid in creditsvc.held_since())
     creditsvc.clear_session_dead(uid)
+    creditsvc.invalidate(uid)
     if uid:
         try:
             await accountrisk.note_refresh_success(uid, auth['_risk_auth_dir'],
@@ -207,7 +216,8 @@ async def refresh_all(force: bool = False, now: int | None = None) -> dict:
         # 但**状态位停用（manual_disabled）要照常续期**——那条路的语义是
         # 「只摘对话流量，凭证与积分保持活跃」（issue #45）。
         from ..custom import task_gate
-        if acct.get('disabled_by_panel') or task_gate.paused(base_dir, acct.get('uid')):
+        if (acct.get('disabled_by_panel') or task_gate.paused(base_dir, acct.get('uid'))
+                or str(acct.get('uid')) in creditsvc.held_since()):
             stats['skipped'] += 1
             continue
         # 注意：`skip_tasks` 只跳过**成长任务**（签到/旅行/活跃等），不跳过
@@ -245,6 +255,11 @@ async def refresh_all(force: bool = False, now: int | None = None) -> dict:
             _note_failure(label, '缺少 refreshToken，无法续期（需重新扫码或登录）', acct)
             stats['failed'] += 1
             continue
+        if str(payload.get('uid')) in creditsvc.held_since():
+            stats['checked'] -= 1
+            stats['skipped'] += 1
+            continue
+        payload['_renew_source'] = 'scheduled'
         ok, message, _ = await refresh_and_save(name, base_dir, payload)
         if not ok:
             _note_failure(label, message, acct)

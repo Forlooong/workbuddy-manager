@@ -13,20 +13,35 @@ router = APIRouter()
 _lock = asyncio.Lock()
 _cached = None
 _cached_at = 0.0
+_partial = None
+_partial_at = 0.0
+_generation = 0
+
+
+def invalidate():
+    global _cached, _cached_at, _partial, _partial_at, _generation
+    _generation += 1
+    _partial = None
+    _partial_at = 0.0
+    _cached = None
+    _cached_at = 0.0
 
 
 @router.get('/v1/pool-balance')
-async def pool_balance(request: Request):
-    global _cached, _cached_at
+async def pool_balance(request: Request, partial: bool = False):
+    global _cached, _cached_at, _partial, _partial_at
     error = gateway.authorize_read(request)
     if error is not None:
         return error
     async with _lock:
-        if _cached is not None and time.monotonic() - _cached_at < 300:
-            return JSONResponse(_cached)
+        cached, stamp = (_partial, _partial_at) if partial else (_cached, _cached_at)
+        if cached is not None and time.monotonic() - stamp < 300:
+            return JSONResponse(cached)
+        generation = _generation
         try:
             result = await asyncio.wait_for(
-                balances.collect(upstreamsvc.list_upstreams(), accounts.query_account_credits),
+                balances.collect(upstreamsvc.list_upstreams(), accounts.query_account_credits,
+                                 partial=partial),
                 timeout=50,
             )
         except Exception:
@@ -34,5 +49,9 @@ async def pool_balance(request: Request):
                 {'error': {'message': '号池余额查询暂不可用，请稍后重试'}},
                 status_code=503,
             )
-        _cached, _cached_at = result, time.monotonic()
+        if generation == _generation:
+            if partial:
+                _partial, _partial_at = result, time.monotonic()
+            else:
+                _cached, _cached_at = result, time.monotonic()
         return JSONResponse(result)

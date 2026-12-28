@@ -456,18 +456,25 @@ def merge_pool_status(accounts: list[dict], status: dict) -> list[dict]:
         if isinstance(item, dict) and item.get('uid'):
             pool[str(item['uid'])] = item
 
+    from . import credits as balances
+    from ..custom import billing_observation
     dead = _session_dead_cached()
+    holds = balances.hold_kinds()
+    history = billing_observation.history()
     for a in accounts:
         p = pool.get(a['uid'])
         a['in_pool'] = p is not None
-        # 登录态失效（issue #490）：单独给一个布尔字段，前端据此渲染「需重登」。
-        # 不能只塞中文 invalid_reason —— 前端原来只在「未加载」分支用它，
-        # 池内账号看到的是「在线」+ 积分空白的误导组合。
-        a['needs_relogin'] = a['uid'] in dead
-        if a['needs_relogin']:
+        uid = a['uid']
+        kind = holds.get(uid)
+        a['needs_relogin'] = uid in dead
+        a['session_review'] = kind in ('gateway', 'legacy')
+        a['session_restricted'] = kind == 'restricted'
+        a['billing_events'] = billing_observation.recent(uid, history)
+        if a['needs_relogin'] or kind:
             a['credits'] = None
             if not a.get('invalid_reason'):
-                a['invalid_reason'] = '登录态失效（连续被上游拒绝），请检查令牌或重新登录'
+                a['invalid_reason'] = ('上游明确限制该账号' if a['session_restricted'] else
+                                       '登录状态待核验' if a['session_review'] else '登录态失效，请重新登录')
         if not p:
             # 上游未返回该账号：可能刚添加尚未重载，也可能上游根本没加载成功。
             # 保持其余字段为 None（前端据此单独展示，而不是当成「在线」）。
@@ -484,7 +491,7 @@ def merge_pool_status(accounts: list[dict], status: dict) -> list[dict]:
             continue
         credits = p.get('credits')
         # 登录态失效时上游那份 credits 也是旧快照，不能覆盖掉上面刚置的空值。
-        if not a['needs_relogin']:
+        if not a['needs_relogin'] and not kind:
             a['credits'] = int(credits) if isinstance(credits, (int, float)) else None
         a['cooling'] = bool(p.get('cooling'))
         # 冷却剩余秒数：上游状态机给的是权威值（可能是它解析出的「上游重置时刻」，

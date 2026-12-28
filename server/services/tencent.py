@@ -23,7 +23,7 @@ from typing import Any
 import httpx
 
 from .. import config
-from ..custom import task_gate
+from ..custom import billing_observation, task_gate
 from .realm import (
     CN,
     GLOBAL,
@@ -699,6 +699,7 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
                 if not same_credentials(current, auth):
                     return False, '账号凭证已变更，请刷新列表后再试', {}
             resp = await client.post(url, headers=headers)
+            billing_observation.observe(resp)
     except (httpx.LocalProtocolError, UnicodeEncodeError):
         # httpx 的请求头编码错误可能带完整的 header value。
         return False, '刷新请求头格式异常，请检查账号文件', {}
@@ -734,7 +735,7 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
         reason = '12153' if code == '12153' else 'invalid_grant'
         return False, f'刷新凭证已被拒绝（HTTP {resp.status_code}，{reason}），请重新扫码或登录', {'session_rejected': True}
     if resp.status_code == 401:
-        return False, '刷新请求被拒绝（HTTP 401），请检查账号状态；持续失败时请重新扫码或登录', {}
+        return False, '刷新请求被拒绝（HTTP 401），请稍后单独核验账号', {}
     if not 200 <= resp.status_code < 300:
         return False, f'刷新失败（HTTP {resp.status_code}），请检查上游服务和网络后再试', {}
     if code not in ('', '0', '200'):
@@ -1017,6 +1018,7 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
                 if resp.status_code != 404:
                     break
         assert resp is not None
+        billing_observation.observe(resp)
         if message := task_gate.limited(resp):
             return False, None, message, []
         code, data = _credit_envelope(resp)
@@ -1094,6 +1096,7 @@ async def _fetch_enterprise_credits(
             resp = await client.post(
                 f'{billing_base(realm)}{path}', json={}, headers=hdr
             )
+        billing_observation.observe(resp)
         if message := task_gate.limited(resp):
             return False, None, message, []
         code, data = _credit_envelope(resp)

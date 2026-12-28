@@ -70,7 +70,7 @@ def sync_holds() -> None:
         return
     target = paths[1] / '.shared-login-holds'
     held = {hashlib.sha256(uid.encode()).hexdigest(): int(start + credits._SESSION_DEAD_TTL)
-            for uid, start in credits.session_dead_since().items()}
+            for uid, start in credits.held_since().items()}
     raw = json.dumps(held, sort_keys=True).encode()
     if target.is_symlink():
         raise ValueError('Invalid shared login holds path')

@@ -16,6 +16,15 @@ for (const flags of [{manual_disabled: true}, {needs_relogin: true}, {manual_dis
 }
 assert.equal(availabilityOf({...online, manual_disabled: true, disabled: true}), 'manualDisabled');
 assert.equal(needsRelogin({...online, disabled_by_panel: true, needs_relogin: true}), false);
+for (const a of [{...online, session_review: true},
+  {...online, session_review: true, disabled: true, disabled_reason: 'manager:needs_relogin'}]) {
+  assert.equal(availabilityOf(a), 'sessionReview');
+  assert.equal(availabilityLabelKey(availabilityOf(a), a), 'accounts.badgeReview');
+  assert.equal(accountBalance(a, {ok: 900}), null);
+  assert.equal(needsRelogin(a), false);
+}
+assert.equal(availabilityOf({...online, session_restricted: true}), 'disabled');
+assert.equal(availabilityOf({...online, session_review: false}), 'online');
 const rejected = {...online, needs_relogin: true};
 assert.equal(needsRelogin(rejected), true);
 assert.equal(accountBalance(rejected, {ok: 950}), null);

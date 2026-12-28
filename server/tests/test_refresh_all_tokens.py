@@ -36,7 +36,8 @@ class RefreshAllTokensOrchestrationTest(unittest.TestCase):
 
     def _run(self, account_list: list[dict], results: dict[str, dict],
              reload_result: tuple[bool, str] = (True, '')) -> tuple[dict, list]:
-        async def fake_refresh(filename: str, base_dir):
+        async def fake_refresh(filename: str, base_dir, *, batch=False):
+            self.assertTrue(batch)
             return results[filename]
 
         reload_calls: list = []

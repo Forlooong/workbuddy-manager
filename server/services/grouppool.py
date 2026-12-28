@@ -541,6 +541,8 @@ async def _account_paused(acct: dict) -> bool:
     与 `tencent._risk_checked_client` 同一语义：被预警暂停的账号不向腾讯发请求。
     这里在直连前显式检查，避免绕开 `_account_http_client` 的暂停闸门。
     """
+    if str(acct.get('uid')) in creditsvc.held_since():
+        return True
     directory = str(acct.get('_risk_auth_dir') or '').strip()
     if not directory:
         return False
@@ -573,6 +575,9 @@ async def _try_refresh_account_token(acct: dict) -> bool:
             acct.update(current)
             return True
 
+        if str(current['uid']) in creditsvc.held_since():
+            return False
+        current['_renew_source'] = 'group'
         ok, _msg, fields = await renew.refresh_and_save(path.name, path.parent, current)
         if ok:
             acct.update(fields)

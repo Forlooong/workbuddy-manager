@@ -57,7 +57,8 @@ def package(work):
     main.write_text(source.replace(needle, f"version='{release[1:]}'"))
     compile(main.read_bytes(), str(main), 'exec')
     (dest / '.version').write_text(release + '\n')
-    for name in ('server/custom/shared_pool.py', 'upstream/internal/pool/shared.go',
+    for name in ('server/custom/billing_observation.py', 'server/custom/pool_balance.py',
+                 'server/custom/shared_pool.py', 'upstream/internal/pool/shared.go',
                  'upstream/internal/auth/shared.go', 'server/custom/task_gate.py', 'server/custom/diagnostics.py',
                  'server/custom/stream_result.py', 'server/custom/credit_hold.py',
                  'upstream/internal/server/coordination.go', 'web/out/logs/index.html',
