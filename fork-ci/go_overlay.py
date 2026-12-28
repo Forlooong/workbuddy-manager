@@ -1,4 +1,4 @@
-"""Apply the fork's gateway fix to the verified release source before packaging."""
+"""Apply the fork's Go protections to the verified release source before packaging."""
 import hashlib
 import json
 import os
@@ -20,7 +20,10 @@ REQUIRED = {
     'server': ('TestGateway401Pool', 'TestGateway401Boundaries', 'TestGateway401ObservedPrefix',
                'TestGateway401Sanitized', 'TestGateway401InFlight', 'TestGateway401SingleRecovery',
                'TestChatSessionDeadDisables'),
-    'upstream': ('TestGateway401Classification',),
+    'upstream': ('TestGateway401Classification', 'TestTask429Cluster', 'TestTask429Window',
+                 'TestTask429State', 'TestTask429Concurrent'),
+    'scheduler': ('TestTask429StopsChain', 'TestTask429BalanceOnly', 'TestTaskCheckinOnce',
+                  'TestTaskTravelOff', 'TestTask429PreRefresh', 'TestTask429Batch'),
 }
 
 
@@ -40,7 +43,7 @@ def tree_id(src, order=PurePosixPath):
 def test_go(src, env):
     # go test succeeds even if a named test disappeared or was skipped.
     run = subprocess.run(['go', 'test', '-mod=readonly', '-count=1', '-timeout=3m', '-json',
-                          './internal/pool', './internal/server', './internal/upstream'],
+                          *(f'./internal/{pkg}' for pkg in REQUIRED)],
                          cwd=src, env=env, stdout=subprocess.PIPE, check=False)
     missing = {('workbuddy2api/internal/' + pkg, test)
                for pkg, tests in REQUIRED.items() for test in tests}
@@ -55,7 +58,7 @@ def test_go(src, env):
         elif event['Action'] == 'build-output':
             print(event['Output'], end='')
     run.check_returncode()
-    require(not missing, f'401 regression tests missing or skipped: {sorted(missing)}')
+    require(not missing, f'Go regression tests missing or skipped: {sorted(missing)}')
 
 
 def prepare_go(src):
@@ -69,11 +72,13 @@ def prepare_go(src):
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     env['GIT_CEILING_DIRECTORIES'] = str(src.resolve().parent)
     apply = ['git', '-c', 'core.autocrlf=false', 'apply', '--whitespace=error']
-    patch = HERE / 'gateway401.patch'
-    subprocess.run([*apply, '--check', patch], cwd=src, env=env, check=True)
-    subprocess.run([*apply, patch], cwd=src, env=env, check=True)
-    patched = tree_id(src)
-    require(patched != pristine, 'Gateway 401 patch was not applied')
+    patched = pristine
+    for name in ('gateway401.patch', 'tasks429.patch'):
+        patch = HERE / name
+        subprocess.run([*apply, '--check', patch], cwd=src, env=env, check=True)
+        subprocess.run([*apply, patch], cwd=src, env=env, check=True)
+        previous, patched = patched, tree_id(src)
+        require(patched != previous, f'{name} was not applied')
 
     env.update(GOWORK='off', GOENV='off', GOFLAGS='', CGO_ENABLED='0')
     subprocess.run(['go', 'mod', 'verify'], cwd=src, env=env, check=True)
@@ -84,7 +89,7 @@ def prepare_go(src):
                        env=dict(env, GOOS='linux', GOARCH='amd64'))
     require(tree_id(src) == patched, 'Go checks changed packaged source')
     marker.write_bytes((patched + '\n').encode('ascii'))
-    print(f'Gateway 401 verified: {original} -> {patched}')
+    print(f'Go 401 and task 429 verified: {original} -> {patched}')
     return patched
 
 
