@@ -163,6 +163,7 @@ export interface AccountsResponse {
   pool_available?: boolean;
   /** 是否由面板直接管理同址分组的独立账号池。 */
   local_group_pool?: boolean;
+  shared_pool?: boolean;
   full_pause_supported?: boolean;
   /**
    * 分组上下文（多账号池）：这次列表来自哪个分组。默认分组也带这个字段

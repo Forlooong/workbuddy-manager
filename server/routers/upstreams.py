@@ -118,6 +118,9 @@ def delete_upstream(upstream_id: int, request: Request,
     upstream = upstreamsvc.get_upstream(upstream_id)
     if upstream is None:
         raise HTTPException(status_code=404, detail='上游不存在')
+    from ..custom import shared_pool
+    if shared_pool.reserved(upstream):
+        raise HTTPException(409, '请先解除账号池共享')
     # 分组里还有账号时拒绝删除：删记录会让那个账号目录从面板里消失——文件仍在
     # 磁盘上，但面板不再有它的任何入口（移不走、删不掉、也看不见），只能去
     # 宿主机上手动处理。先把账号移走或删除，再删分组。

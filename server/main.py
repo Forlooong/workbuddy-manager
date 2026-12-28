@@ -71,6 +71,8 @@ async def lifespan(app: FastAPI):
 def _start_services() -> None:
     config.ensure_dirs()
     db.connect()
+    from .custom import shared_pool
+    shared_pool.initialize()
     security.load_users()  # 首次启动会自动生成管理员并打印一次密码
     weak_admins = security.weak_admin_passwords()
     if weak_admins:

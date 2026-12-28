@@ -25,6 +25,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from . import config, db
+from .custom import shared_pool
 
 # 默认上游的 id 约定：None（而不是某个魔法数字）。
 # 为什么不用 0：0 在 SQL 里是合法 id，前端序列化时 '' / 0 / null 极易混淆，
@@ -165,6 +166,7 @@ def create_upstream(name: object, base_url: object, api_key: object = '',
     if not nm:
         raise ValueError('上游名称不能为空')
     url = normalize_base_url(base_url)
+    shared_pool.guard({}, {'auth_dir': normalize_auth_dir(auth_dir)})
     now = int(time.time())
     uid = db.execute(
         'INSERT INTO upstreams(name, base_url, api_key, note, enabled, auth_dir, container, '
@@ -204,6 +206,7 @@ def update_upstream(upstream_id: object, patch: dict) -> dict | None:
         fields['auth_dir'] = normalize_auth_dir(patch['auth_dir'])
     if 'container' in patch:
         fields['container'] = normalize_container(patch['container'])
+    shared_pool.guard(current, fields)
     if fields:
         fields['updated_at'] = int(time.time())
         assignments = ', '.join(f'{k} = ?' for k in fields)
@@ -287,6 +290,10 @@ def resolve_for_key(key: dict | None) -> dict:
         raise UpstreamUnavailable(
             f'密钥绑定的上游「{row["name"]}」已停用 —— 启用它，或把密钥改绑到其它上游',
             public_message='密钥绑定的上游已停用，请联系管理员检查绑定')
+    if shared_pool.reserved(row):
+        if not shared_pool.member(row):
+            raise UpstreamUnavailable('共享池配置不一致')
+        return default_upstream()
     return row
 
 
@@ -344,7 +351,7 @@ def uses_local_group_pool(upstream: dict | None) -> bool:
     100% 落到默认分组（分组外）的账号上，造成分组隔离静默失效（issue #510）。
     未配置 `auth_dir` 的同址接入点、或已指向独立异址实例的分组不受影响，仍走远端转发。
     """
-    if not upstream or upstream.get('is_default'):
+    if not upstream or upstream.get('is_default') or shared_pool.member(upstream):
         return False
     auth_dir = str(upstream.get('auth_dir') or '').strip()
     if not auth_dir:

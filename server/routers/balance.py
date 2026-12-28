@@ -94,7 +94,10 @@ def _local_members(auth_dir: str, scope: str) -> set[str]:
     if not auth_dir:
         return set()
     try:
+        from ..custom import shared_pool
         rows = wb2api.list_auth_accounts(Path(auth_dir))
+        for other in shared_pool.peers(auth_dir):
+            rows.extend(wb2api.list_auth_accounts(other))
     except (OSError, ValueError, TypeError, AttributeError):
         return set()
     return {str(row['uid']) for row in rows if row.get('uid') and _in_scope(row, scope)

@@ -446,3 +446,124 @@ class TaskGuard(Fixture):
         with self.assertRaises(asyncio.CancelledError):
             asyncio.run(tencent.checkin(self.auth))
         self.assertEqual(self.feedback[-1]['result'], 'failed')
+
+
+class SharedPoolTest(Fixture):
+    def setUp(self):
+        super().setUp()
+        import os
+        from server import upstreamsvc
+        from server.services import accountcache
+        self.enterContext(mock.patch.dict(os.environ, WB_SHARED_AUTH_DIR='', WB_SHARED_GROUP_ID=''))
+        self.env = os.environ
+        self.svc = upstreamsvc
+        self.a = Path(self.tmp).resolve() / 'first'
+        self.b = self.a.with_name('second')
+        self.a.mkdir()
+        self.b.mkdir()
+        self.enterContext(mock.patch.object(config, 'AUTH_DIR', self.a))
+        self.enterContext(mock.patch.object(config, 'WB2API_BASE', 'http://127.0.0.1:12345'))
+        self.group = upstreamsvc.create_upstream('second', config.WB2API_BASE, auth_dir=str(self.b))
+        self.gid = self.group['id']
+        self.addCleanup(accountcache.clear)
+        for directory, uid in ((self.a, 'one'), (self.b, 'two')):
+            tencent.write_auth_file(dict(uid=uid, access_token='fixture', expires_at=int(time.time())+3600), directory)
+        self.status = dict(connected=True, fork_runtime=dict(shared_pool=True, coordination=True),
+                           accounts=[dict(uid=x, credits=i, disabled=False, manual_disabled=False,
+                                          cooling=False, realm='cn') for i, x in enumerate(('one', 'two'), 1)])
+        self.enterContext(mock.patch.object(accounts.wb2api, 'get_status', return_value=self.status))
+        self.env['WB_SHARED_AUTH_DIR'] = str(self.b)
+        self.env['WB_SHARED_GROUP_ID'] = str(self.gid)
+
+    def test_opt_in_and_routing(self):
+        s = self.svc
+        key = {'upstream_id': self.gid}
+        self.assertFalse(s.uses_local_group_pool(self.group))
+        for item in [self.key, key, {}]:
+            self.assertTrue(s.resolve_for_key(item)['is_default'])
+        self.assertTrue(s.uses_local_group_pool(dict(self.group, id=self.gid + 1)))
+        self.assertTrue(s.uses_local_group_pool(dict(self.group, api_key='other')))
+        self.env['WB_SHARED_AUTH_DIR'] = str(self.a)
+        with self.assertRaises(s.UpstreamUnavailable):
+            s.resolve_for_key(key)
+        self.env['WB_SHARED_AUTH_DIR'] = ''
+        self.assertEqual(s.resolve_for_key(key)['id'], self.gid)
+        self.assertTrue(s.uses_local_group_pool(self.group))
+
+    def test_separate_management_one_pool(self):
+        from server.routers import balance
+        from server.services import creditqueue
+        for gid, uid in ((None, 'one'), (self.gid, 'two')):
+            listing = asyncio.run(accounts.list_accounts(gid, {}))
+            self.assertTrue(listing['shared_pool'] and listing['full_pause_supported'])
+            self.assertFalse(listing['local_group_pool'])
+            self.assertEqual([a['uid'] for a in listing['accounts'] if a['in_pool']], [uid])
+        self.assertEqual(balance._local_members(str(self.a), 'cn'), {'one', 'two'})
+        with mock.patch.object(balance, '_pool_cache', {}):
+            self.assertEqual(asyncio.run(balance._pool_credits(self.key, 'cn')), 3)
+        [(group, reason)] = creditqueue._groups()
+        self.assertTrue(group['is_default'] and not reason)
+        async def read():
+            cycle = creditqueue._Round(group, creditqueue._plan(), False, None)
+            with mock.patch.object(cycle, 'check'):
+                return await cycle.read()
+        both = asyncio.run(read())
+        self.assertEqual(set(both), {'one', 'two'})
+        self.assertEqual(both['two']['_shared_dir'], str(self.b))
+        self.assertFalse(creditqueue._same_identity(both['one'], dict(both['one'], _shared_dir=str(self.b))))
+
+    def test_group_protection_and_duplicate(self):
+        from server.routers import upstreams
+        for patch in [dict(auth_dir=str(self.a)), dict(enabled=False), dict(api_key='other'),
+                      dict(base_url='http://127.0.0.1:6789'), dict(container='other')]:
+            with self.assertRaises(ValueError):
+                self.svc.update_upstream(self.gid, patch)
+        self.assertEqual(self.svc.update_upstream(self.gid, {'name': 'renamed'})['name'], 'renamed')
+        with self.assertRaises(ValueError):
+            self.svc.create_upstream('third', config.WB2API_BASE, auth_dir=str(self.b))
+        with self.assertRaises(HTTPException) as raised:
+            upstreams.delete_upstream(self.gid, None, {})
+        self.assertEqual(raised.exception.status_code, 409)
+        path = tencent.find_auth_file_for_uid('two', self.b)
+        path.rename(path.with_suffix('.json.disabled'))
+        with self.assertRaisesRegex(ValueError, '共享池'):
+            tencent.write_auth_file({'uid': 'two'}, self.a)
+        self.assertIsNone(tencent.find_auth_file_for_uid('two', self.a))
+
+    def test_login_alert_transient_and_recoverable(self):
+        from server.custom import shared_pool
+        import hashlib
+        shared_pool.initialize()
+        f = self.b / '.shared-login-holds'
+        credits.note_session_failure('two')
+        self.assertEqual(json.loads(f.read_bytes()), {})
+        credits.note_session_failure('two')
+        self.assertEqual(list(json.loads(f.read_bytes())), [hashlib.sha256(b'two').hexdigest()])
+        self.status['accounts'][1].update(disabled=True, disabled_reason='manager:needs_relogin')
+        row = asyncio.run(accounts.list_accounts(self.gid, {}))['accounts'][0]
+        self.assertTrue(row['needs_relogin'] and not row['disabled'])
+        credits.clear_session_dead('two')
+        self.assertEqual(json.loads(f.read_bytes()), {})
+        self.env['WB_SHARED_GROUP_ID'] = '999'
+        with self.assertRaises(ValueError):
+            shared_pool.initialize()
+
+    def test_cooling_uses_selected_directory(self):
+        with mock.patch.object(accounts.wb2api, 'force_clear_account_cooling',
+                               return_value=(True, '', {})) as clear:
+            name = tencent.find_auth_file_for_uid('two', self.b).name
+            bound = asyncio.run(accounts.account_clear_cooling(name, self.gid, {}))
+            self.assertTrue(bound['ok'])
+            clear.assert_awaited_once_with('two')
+            with self.assertRaises(HTTPException):
+                asyncio.run(accounts.account_clear_cooling(name, None, {}))
+            self.assertEqual(clear.await_count, 1)
+
+    def test_risk_events_keep_source(self):
+        with mock.patch.object(accountrisk, 'classify_task', return_value=('token_refresh', 429)), \
+                mock.patch.object(accountrisk, 'pause_refresh') as pause:
+            asyncio.run(accountrisk.handle_tasks([dict(uid='two', ts=int(time.time())+1)], self.a))
+            self.assertEqual(pause.await_args.args, ('two', self.b))
+        with mock.patch.object(accountrisk, 'observe_pause') as observe:
+            asyncio.run(accountrisk.paused_targets(self.a))
+            self.assertEqual([c.args[1]['uid'] for c in observe.call_args_list], ['one'])

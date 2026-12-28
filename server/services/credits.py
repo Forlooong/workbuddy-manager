@@ -312,8 +312,11 @@ def _locally_expired(auth: dict) -> bool:
 def _save_session_dead(marks: dict) -> None:
     try:
         db.set_setting(_SESSION_DEAD_KEY, json.dumps(marks, ensure_ascii=False))
+        from ..custom import shared_pool
+        shared_pool.sync_holds()
     except Exception:  # noqa: BLE001
-        pass
+        import logging
+        logging.getLogger(__name__).warning('Unable to synchronize session alerts')
     # 标记一变，两个缓存都得立刻失效：列表侧 30 秒的 uid 集合缓存，以及
     # 账号列表本身 4 秒的响应缓存 —— 否则用户刚恢复/刚置位看到的是旧状态。
     try:

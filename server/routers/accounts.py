@@ -16,6 +16,7 @@ from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Reques
 from fastapi.responses import StreamingResponse
 
 from .. import config, db, security, upstreamsvc
+from ..custom import shared_pool
 from ..custom import task_gate
 from ..iputil import client_ip
 from ..services import (
@@ -891,6 +892,7 @@ async def list_accounts(upstream_id: int | None = Query(None),
         'pool_synced': synced,
         'pool_available': bool(status.get('connected')),
         'local_group_pool': local_group_pool,
+        'shared_pool': bool(shared_pool.managed(group) and (status.get('fork_runtime') or {}).get('shared_pool')),
         'full_pause_supported': bool(not local_group_pool and (status.get('fork_runtime') or {}).get('coordination')),
         # 分组上下文：前端据此标注「本列表来自哪个分组」，并决定能否在这里
         # 管理账号（没有本地目录的分组只能看，不能加 / 移 / 删）。
@@ -1805,7 +1807,7 @@ def account_admin_api_status(upstream_id: int | None = Query(None),
     这时返回 `enabled=None`（未知），前端就不会拿默认分组的开关状态去误导它。
     """
     group = _group(upstream_id)
-    if not group.get('is_default'):
+    if not group.get('is_default') and not shared_pool.member(group):
         return {'enabled': None}
     enabled, _ = wb2api.admin_enabled_in_config()
     # 只回开关状态，不回配置路径（`where`）——那是部署信息，前端也用不到，
@@ -2319,6 +2321,8 @@ def _realm_uid_filter(realm: str | None) -> dict[str, str] | None:
     r = 'global' if str(realm).strip().lower() == 'global' else 'cn'
     try:
         accounts = wb2api.list_auth_accounts()
+        for other in shared_pool.peers(config.AUTH_DIR):
+            accounts.extend(wb2api.list_auth_accounts(other))
     except Exception:  # noqa: BLE001
         return {}
     out: dict[str, str] = {}
@@ -3334,7 +3338,7 @@ async def account_clear_cooling(
     验证实时状态。只改目标 uid，不碰凭证、积分、禁用位或其它账号。
     """
     group = _group(upstream_id)
-    if not group['is_default']:
+    if not group['is_default'] and not shared_pool.member(group):
         # 清冷却要「停上游 → 改 state.json → 启上游」。分组的登记信息里没有
         # state.json 的路径（只有地址 / 密钥 / 账号目录），去改默认实例的
         # state.json 是**改错对象**——那种「成功」比失败更危险。明确拒绝。
@@ -3344,7 +3348,8 @@ async def account_clear_cooling(
                     '可等它自然冷却，或在宿主机上重启该分组的上游实例'),
         )
     try:
-        raw = wb2api.read_account_file_any(filename)
+        raw = (wb2api.read_account_file_any(filename) if group['is_default']
+               else wb2api.read_account_file_any(filename, _require_dir(group)))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail='账号文件不存在') from exc
     uid = str((raw.get('account') or {}).get('uid') or '').strip()
@@ -3375,14 +3380,15 @@ async def account_force_cooling(
       reason: str 可选，冷却原因（缺省为「手动设置冷却」）
     """
     group = _group(upstream_id)
-    if not group['is_default']:
+    if not group['is_default'] and not shared_pool.member(group):
         raise HTTPException(
             status_code=409,
             detail=('该分组暂不支持从面板设置冷却（需要该实例的 state.json 路径）；'
                     '可等它自然冷却，或在宿主机上维护该分组的实例'),
         )
     try:
-        raw = wb2api.read_account_file_any(filename)
+        raw = (wb2api.read_account_file_any(filename) if group['is_default']
+               else wb2api.read_account_file_any(filename, _require_dir(group)))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail='账号文件不存在') from exc
     uid = str((raw.get('account') or {}).get('uid') or '').strip()
@@ -3571,6 +3577,12 @@ async def account_move(
         except (ValueError, OSError, AttributeError):
             moving = ''
         await task_gate.ensure_mutable(src, moving)
+        if shared_pool.managed(dst):
+            if not moving:
+                raise HTTPException(409, '无法确认账号身份')
+            for directory in (dst_dir, *shared_pool.peers(dst_dir)):
+                if directory != src_dir and tencent.find_auth_file_for_uid(moving, directory):
+                    raise HTTPException(409, '共享池已有该账号')
         if moving and task_gate.paused(dst_dir, moving):
             raise HTTPException(409, '请先解除目标分组中的完全暂停')
         try:

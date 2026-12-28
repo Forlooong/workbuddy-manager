@@ -497,7 +497,9 @@ def merge_pool_status(accounts: list[dict], status: dict) -> list[dict]:
         # 只透传列表形态（前端直接 .map()）；异常类型归空列表，避免整页崩掉。
         _rl = p.get('rate_limited_models')
         a['rate_limited_models'] = _rl if isinstance(_rl, list) else []
-        a['disabled'] = bool(p.get('disabled'))
+        # The temporary login hold is not an upstream ban or an admin action.
+        login_hold = p.get('disabled_reason') == 'manager:needs_relogin'
+        a['disabled'] = bool(p.get('disabled')) and not login_hold
         # 运维手动停用（上游 issue #138/#118，本面板 issue #45）。与 `disabled`
         # **并列独立**：那个是上游按错误分类自动禁的（包括上游账号封禁），
         # 这个是运维主动摘的，前者可 revive、后者该 enable。上游对叠加态
@@ -507,7 +509,7 @@ def merge_pool_status(accounts: list[dict], status: dict) -> list[dict]:
         a['manual_disabled'] = bool(p.get('manual_disabled'))
         a['manual_reason'] = str(p.get('manual_reason') or '')
         # request illegal 表示上游账号封禁，重登无法解封；14017 只软冷却。
-        a['disabled_reason'] = str(p.get('disabled_reason') or '')
+        a['disabled_reason'] = '' if login_hold else str(p.get('disabled_reason') or '')
         a['success_count'] = p.get('success_count')
         a['in_flight'] = p.get('in_flight')
         a['breaker_fails'] = p.get('breaker_fails')

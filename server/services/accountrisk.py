@@ -10,6 +10,7 @@ import time
 import weakref
 
 from .. import config, db, upstreamsvc
+from ..custom import shared_pool
 from . import accountcache, wb2api
 from ..custom import task_gate
 
@@ -163,8 +164,12 @@ async def paused_targets(directory: Path | str | None) -> set[str]:
         return protected
     status = await wb2api.get_status(base_url=group['base_url'], api_key=upstreamsvc.forward_api_key(group))
     if status.get('connected'):
+        local = ({a['uid'] for a in wb2api.list_auth_accounts(Path(scope))}
+                 if shared_pool.managed(group) else None)
         for account in status.get('accounts') or []:
             uid = str(account.get('uid') or '')
+            if local is not None and uid not in local:
+                continue
             if task_gate.full_pause(account):
                 protected.add(uid)
                 continue
@@ -359,7 +364,8 @@ async def handle_tasks(events: list[dict], directory: Path | str | None = None) 
     enabled = initialize()
     if directory is not None:
         target = Path(scope_of(directory))
-        dir_accounts = [(target, a) for a in wb2api.list_auth_accounts(target)]
+        dir_accounts = [(p, a) for p in (target, *shared_pool.peers(target))
+                        for a in wb2api.list_auth_accounts(p)]
     else:
         seen_scopes: set[str] = set()
         dir_accounts = []
@@ -460,6 +466,8 @@ async def _collect_warnings(*, group_id: int | None, all_groups: bool,
             failed_groups.append(group['name'])
         pool = {str(a.get('uid')): a for a in status.get('accounts') or []}
         local = {a['uid']: a for a in wb2api.list_auth_accounts(Path(scope))}
+        if shared_pool.managed(group):
+            pool = {uid: account for uid, account in pool.items() if uid in local}
         for uid, account in pool.items():
             observe_pause(scope, {**local.get(uid, {}), **account})
         rows = _warning_rows(scope, include_acknowledged=include_acknowledged, active_only=active_only)

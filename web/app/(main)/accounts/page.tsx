@@ -2005,6 +2005,9 @@ export default function AccountsPage() {
         </p>
       )}
 
+      {values.pool?.shared_pool && (
+        <p className="px-1 text-xs text-muted-foreground">{t('keys.sharedPool')}</p>
+      )}
       {/* 同址独立目录的停用方式与上游管理接口不同。 */}
       {sharedInstance && (
         <div className="flex items-start gap-2.5 rounded-2xl bg-amber-500/10 px-3.5 py-3 ring-1 ring-amber-500/20">

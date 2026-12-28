@@ -16,6 +16,7 @@ from urllib.parse import quote
 from weakref import WeakValueDictionary
 
 from .. import db, upstreamsvc
+from ..custom import shared_pool
 from . import accountcache, accountrisk, credits, globalinit, reload, taskpacing, taskrun, updater, wb2api
 from .realm import realm_of
 
@@ -109,6 +110,8 @@ def _groups() -> list[tuple[dict, str]]:
     groups = []
     dirs, endpoints = Counter(), Counter()
     for g in upstreamsvc.list_upstreams():
+        if shared_pool.member(g):
+            continue  # the default round reads both directories, once
         if not g.get('auth_dir'):
             # 删除目录配置后仍要显示未处理记录。无本地目录的普通接入点不参与排队。
             state = db.get_setting(_state_key(g))
@@ -137,6 +140,8 @@ def _groups() -> list[tuple[dict, str]]:
 def _scope(group: dict) -> str:
     # 分组更换了目录或实例时，旧操作记录不能当作新实例的管理权限。
     identity = f"{upstreamsvc._base_key(group['base_url'])}\n{_directory(group)}"
+    for peer in shared_pool.peers(_directory(group)):
+        identity += '\n' + str(peer)
     return hashlib.sha256(identity.encode()).hexdigest()
 
 
@@ -211,6 +216,8 @@ async def manual_change(group: dict):
 def note_manual_change(group: dict, uid: str, disabled: bool) -> None:
     """手动操作已成功，立即同步所有权。直接在上游操作由下一轮 _reconcile 兜底。"""
     try:
+        if shared_pool.member(group):
+            group = upstreamsvc.default_upstream()
         state = _state(group, _plan())
         if state['scope'] != _scope(group):
             return
@@ -237,6 +244,7 @@ def _available(account: dict) -> bool:
 def _same_identity(account: dict, other: dict) -> bool:
     # 同一 uid 可能在个人与企业之间切换，积分来源和账户额度都会改变。
     return (account['realm'] == other.get('realm') and account['file'] == other.get('file')
+            and account.get('_shared_dir') == other.get('_shared_dir')
             and account['enterprise_id'] == other.get('enterprise_id', ''))
 
 
@@ -316,6 +324,9 @@ class _Round:
     async def read(self) -> dict[str, dict]:
         self.check()
         files = await asyncio.to_thread(wb2api.list_auth_accounts, self.path)
+        for peer in shared_pool.peers(self.path):
+            others = await asyncio.to_thread(wb2api.list_auth_accounts, peer)
+            files.extend(dict(a, _shared_dir=str(peer)) for a in others)
         self.check()
         status = await wb2api.get_status(**self.endpoint)
         self.check()
@@ -333,7 +344,7 @@ class _Round:
             if not p or a['disabled_by_panel']:
                 continue
             if (counts[uid] != 1 or uid in ('.', '..') or quote(uid, safe='') != uid
-                    or (self.path / a['file']).is_symlink()
+                    or (Path(a.get('_shared_dir') or self.path) / a['file']).is_symlink()
                     or (p.get('realm') and p['realm'] != a['realm'])
                     or type(p.get('manual_disabled')) is not bool
                     or type(p.get('disabled')) is not bool
@@ -355,10 +366,11 @@ class _Round:
         self.check()
         uid = account['uid']
         try:
-            if (self.path / account['file']).is_symlink():
+            source = Path(account.get('_shared_dir') or self.path)
+            if (source / account['file']).is_symlink():
                 raise ValueError('changed')
-            raw = wb2api.read_account_file(account['file'], self.path)
-            auth = globalinit.auth_dict_from_raw(raw, self.path)
+            raw = wb2api.read_account_file(account['file'], source)
+            auth = globalinit.auth_dict_from_raw(raw, source)
             if (auth['uid'] != uid or realm_of(auth) != account['realm']
                     or auth['enterprise_id'] != account['enterprise_id']
                     or auth['expires_at'] and auth['expires_at'] <= time.time()):
@@ -422,6 +434,8 @@ class _Round:
                 managed[uid] = {'pending': 'disable', 'reason': reason, 'disabled_at': int(time.time()),
                                 'credits_at_disable': value, 'realm': realm, 'file': current['file'],
                                 'enterprise_id': current['enterprise_id']}
+                if '_shared_dir' in current:
+                    managed[uid]['_shared_dir'] = current['_shared_dir']
             elif _owned(current, previous):
                 # 启用后的状态读取也可能失败，重启复核时不能将自动启用当作人工豁免。
                 managed[uid] = dict(previous, pending='enable')

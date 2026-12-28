@@ -1,6 +1,6 @@
 # Fork 稳定版的 Go 聊天与后台任务保护
 
-[稳定版工作流](../.github/workflows/fork-stable.yml) 在只读检查任务里运行 [package.py](package.py)。每个新稳定版从匹配版本的官方安装包取出 Go 源码，校验发行包摘要和源码标识，再依次应用 [gateway401.patch](gateway401.patch) 、[tasks429.patch](tasks429.patch) 和 [runtime.patch](runtime.patch)。补丁和构建逻辑保存在上游合并时受保护的 `fork-ci/`。
+[稳定版工作流](../.github/workflows/fork-stable.yml) 在只读检查任务里运行 [package.py](package.py)。每个新稳定版从匹配版本的官方安装包取出 Go 源码，校验发行包摘要和源码标识，再依次应用 [gateway401.patch](gateway401.patch) 、[tasks429.patch](tasks429.patch)、[runtime.patch](runtime.patch) 和 [shared_pool.patch](shared_pool.patch)。补丁和构建逻辑保存在上游合并时受保护的 `fork-ci/`。
 
 通用 APISIX 授权拒绝页触发单账号临时冷却，当前聊天请求停止并返回 503，不会把同一请求转给其他账号。60 秒内两个不同账号收到这种拒绝时，全池暂停新聊天 5 分钟。上游明确要求等待更长时采用更晚的截止时间。Manager 为三种文本协议透传这几类保护性 503 中有效的 Retry-After 秒数。已有流和管理请求继续执行。截止时间随号池状态保存，到期后随正常请求恢复，无主动探测。
 
@@ -32,10 +32,20 @@ Go 的 401 v1 和 429 v2 是保护接口版本。运行标识为打入标识前�
 
 ## 构建检查
 
-[go_overlay.py](go_overlay.py) 校验 Go 模块，运行 pool、server、upstream、scheduler 四个包的测试，逐项确认 27 个关键测试通过，再试编译 Linux amd64 服务。发布包只带源码，构建产物单独丢弃。源码标识按补丁后的内容重算，封包后重新解出核对。
+[go_overlay.py](go_overlay.py) 校验 Go 模块，运行 pool、server、upstream、scheduler 四个包的测试，逐项确认 32 个关键测试通过，再试编译 Linux amd64 服务。发布包只带源码，构建产物单独丢弃。源码标识按补丁后的内容重算，封包后重新解出核对。
 
 在 Actions 选择 **Fork stable release**，勾选 **verify_only** 可对 main 的最近稳定基线演练打包。临时构建号仅用于测试，工作流不会为演练创建标签或发布 Release。
 
 遇到冲突、遗漏测试、编译或归档校验失败时，发布停止。先在匹配的官方源码上核对行为，更新补丁并复跑演练。若官方已经提供同等保护，保留回归测试并明确迁移实现。不要跳过检查直接发布原包。
 
 使用此工作流新生成的正式安装包里的 `upstream/` 升级 Go。已发布的旧包保持原样。仅更新 Manager 时，正在运行的 Go 服务不会随此补丁的提交而变化。
+
+## 可选的共享账号池
+
+默认保持各分组原有路由。只有需要共享的部署才设置以下环境变量。
+
+- Manager 和 Go 同时设置 `WB_SHARED_AUTH_DIR`，指向要加入默认池的本地账号目录。它和默认目录必须是两个独立、无符号链接的同级目录，两个进程使用同一服务用户，并且都能读写这两个目录。
+- Manager 同时设置 `WB_SHARED_GROUP_ID` 为上述目录所属的已启用分组 ID。该分组使用默认实例地址，留空独立上游密钥和容器名。启动前核对目录、分组、账号唯一性及待处理队列，不允许无关分组复用这两个路径。
+- 两个分组各自管理原文件，绑定两者的密钥经同一个 Go 池选号，保留各自的权限、模型限制和额度。账号池共享不会放宽密钥权限、账号并发限制或解除完全暂停。其他分组仍使用原路由。
+- Manager 启动和登录告警变更时将已确认告警的 UID 摘要和原有截止时间原子写入共享目录的 `.shared-login-holds`。首次启用先由 Manager 初始化该文件，再启动 Go。Go 热加载并跳过待重登账号，告警清除或按原规则到期后重新判断健康状态。停用文件不入池，跨组重复 UID 拒绝加载，目录读取失败时保留上一次成功快照。
+- 检查鉴权状态中的 `fork_runtime.shared_pool`、两组账号列表和可用数量。回退时同时撤销这两个进程的共享配置并重启，保留账号原件、账本及状态数据。

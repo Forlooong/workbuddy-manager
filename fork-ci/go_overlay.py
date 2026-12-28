@@ -16,7 +16,9 @@ from dev.pack_upstream_src import _iter_files
 
 REQUIRED = {
     'pool': ('TestGateway401BackoffAndRecovery', 'TestGateway401PersistAndBoundaries',
-             'TestGateway401Window', 'TestGateway401ConcurrentRestart', 'TestFullPauseIndependent'),
+             'TestGateway401Window', 'TestGateway401ConcurrentRestart', 'TestFullPauseIndependent',
+             'TestSharedPoolOptIn', 'TestSharedPoolReload', 'TestSharedPoolConflicts',
+             'TestSharedPoolLoginHold', 'TestSharedPoolWatch'),
     'server': ('TestGateway401Pool', 'TestGateway401Boundaries', 'TestGateway401ObservedPrefix',
                'TestGateway401Sanitized', 'TestGateway401InFlight', 'TestGateway401SingleRecovery',
                'TestChatSessionDeadDisables', 'TestTaskCoordination'),
@@ -74,7 +76,7 @@ def prepare_go(src):
     env['GIT_CEILING_DIRECTORIES'] = str(src.resolve().parent)
     apply = ['git', '-c', 'core.autocrlf=false', 'apply', '--whitespace=error']
     patched = pristine
-    for name in ('gateway401.patch', 'tasks429.patch', 'runtime.patch'):
+    for name in ('gateway401.patch', 'tasks429.patch', 'runtime.patch', 'shared_pool.patch'):
         patch = HERE / name
         subprocess.run([*apply, '--check', patch], cwd=src, env=env, check=True)
         subprocess.run([*apply, patch], cwd=src, env=env, check=True)

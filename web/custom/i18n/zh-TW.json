@@ -1,4 +1,5 @@
 {
+  "sharedPool": "與預設上游共用帳號池，分組僅用於管理帳號。",
   "dailyQuotaCredit": "每日積分上限（0 = 不限）",
   "dailyQuotaCreditHint": "北京時間每天 00:00 恢復，與累計額度分別生效。重設累計用量不會恢復今日額度。按實際扣費結算，進行中請求可能略超。",
   "dailyCreditUsed": "今日積分 {used} / {quota}",

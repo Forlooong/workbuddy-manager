@@ -151,7 +151,11 @@ class SessionDeadTest(_IsolatedDb):
                         ok, value, message, *_ = asyncio.run(credits.get_credits(auth, force=True))
                     self.assertFalse(ok)
                     self.assertIsNone(value)
-                    self.assertIn(f'code={status}', message)
+                    if status == 429:
+                        self.assertIn('HTTP 429', message)
+                        self.assertIn('已暂停相关后台请求', message)
+                    else:
+                        self.assertIn(f'code={status}', message)
                     self.assertIn(uid, credits.session_dead_uids())
                     self.assertIsNone(credits.cached_credits(uid))
 

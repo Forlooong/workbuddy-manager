@@ -538,6 +538,16 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
     if not re.fullmatch(r'[0-9A-Za-z_-]{1,80}', uid):
         raise ValueError(f'账号 uid 形态异常，已拒绝写入（{uid[:40]!r}）')
     base = auth_dir or config.AUTH_DIR
+    from ..custom import shared_pool
+    if shared_pool.peers(base):
+        with file_lock(config.AUTH_DIR / ('.shared-' + uid)):
+            if any(find_auth_file_for_uid(uid, peer) for peer in shared_pool.peers(base)):
+                raise ValueError('共享池中的另一分组已存在此账号，请在原分组重登或移动账号')
+            return _write_checked(account, base, uid, allow_overwrite)
+    return _write_checked(account, base, uid, allow_overwrite)
+
+
+def _write_checked(account: dict, base: Path, uid: str, allow_overwrite: bool) -> tuple[str, bool]:
     base.mkdir(parents=True, exist_ok=True)
     # 先找「这个 uid 已经有的那份文件」：重登/重新导入要**就地改写**，不能在旁边
     # 再建一份规范名的新文件（同 uid 两份文件会让上游读哪份变成文件名排序的
