@@ -912,6 +912,7 @@ _MIGRATIONS: tuple[tuple[str, str, str], ...] = (
     ('request_logs', 'first_token_ms', 'INTEGER'),
     # 首帧延迟：可空（同上）。与 first_token_ms 分开存，见建表注释。
     ('request_logs', 'first_frame_ms', 'INTEGER'),
+    ('request_logs', 'stream_outcome', 'TEXT'),
     # 版本（cn / global）：界面按版本切换时日志与统计要跟着切。
     # 历史记录为 NULL —— 读的时候按 cn 归类（见 realm_of_model 的注释）。
     ('request_logs', 'realm', 'TEXT'),
@@ -1825,8 +1826,8 @@ def _insert_request_log(conn: sqlite3.Connection, fields: dict) -> None:
         'prompt_tokens, completion_tokens, latency_ms, first_token_ms, first_frame_ms, ua, error, '
         'stream, credit, realm, account, cache_hit_tokens, cache_miss_tokens, '
         'cache_write_tokens, effort, channel, cost, account_expected, protocol, task_id, '
-        'task_status, settled, reservation_id, video_upstream_id) '
-        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        'task_status, settled, reservation_id, video_upstream_id, stream_outcome) '
+        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         (fields.get('ts'), fields.get('key_id'), fields.get('ip'),
          fields.get('model'), fields.get('mapped_model'), fields.get('status'),
          fields.get('prompt_tokens'), fields.get('completion_tokens'),
@@ -1839,7 +1840,7 @@ def _insert_request_log(conn: sqlite3.Connection, fields: dict) -> None:
          fields.get('account_expected'), protocol, _clean(fields.get('task_id'), 256),
          _clean(fields.get('task_status'), 32), int(bool(settled)),
          _clean(fields.get('reservation_id'), 64) or None,
-         fields.get('video_upstream_id')),
+         fields.get('video_upstream_id'), fields.get('stream_outcome')),
     )
 
 

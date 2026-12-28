@@ -163,6 +163,7 @@ export interface AccountsResponse {
   pool_available?: boolean;
   /** 是否由面板直接管理同址分组的独立账号池。 */
   local_group_pool?: boolean;
+  full_pause_supported?: boolean;
   /**
    * 分组上下文（多账号池）：这次列表来自哪个分组。默认分组也带这个字段
    * （is_default = true）——界面靠它标注「本列表属于哪一组」。
@@ -814,6 +815,7 @@ export interface RequestLog {
    * 注意 0 是合法值（同一秒内就回帧），判断缺失必须用 `!= null`。
    */
   first_frame_ms: number | null;
+  stream_outcome?: string | null;
   /**
    * 提示词缓存的三段 token（issue #69）：上游（腾讯）在流式末帧 usage 里给。
    * **null = 上游没给这三个字段**（老上游），与「给了 0」不是一回事——

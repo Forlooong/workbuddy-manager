@@ -41,7 +41,8 @@ import logging
 import time
 import uuid
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
+from ..custom import credit_hold, stream_result
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, keysvc, upstreamsvc
@@ -50,7 +51,7 @@ from . import gateway
 
 logger = logging.getLogger('workbuddy.responses')
 
-router = APIRouter(tags=['responses'])
+router = APIRouter(dependencies=[Depends(credit_hold.lifetime, scope='request')], tags=['responses'])
 
 # 单个请求最多翻译多少个 output item（文本/推理/工具各算一个）。设上限是因为
 # 事件里的 index 由我们分配、与上游数组同长；上游给的畸形数据不该让我们无限
@@ -1901,11 +1902,17 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         req = client.build_request('POST', url, json=payload,
                                    headers=up_headers)
         resp = await client.send(req, stream=True)
+    except asyncio.CancelledError:
+        await stream_result.close(client)
+        gateway._record(key, ip, model or '', mapped or '', 499, 0, 0,
+                int((time.time() - started) * 1000), ua, gateway.CLIENT_DISCONNECTED, True,
+                stream_outcome='cancelled', effort=effort, protocol='responses')
+        raise
     except Exception as exc:  # noqa: BLE001
         diagnostic = gateway._upstream_diagnostic(exc, upstream)
-        await client.aclose()
+        await stream_result.close(client)
         latency = int((time.time() - started) * 1000)
-        gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, True,
+        gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, True, stream_outcome=stream_result.exception_result(exc),
                         account_expected=gateway._account_expected_after_error(exc), protocol='responses')
         return _failed(gateway._UPSTREAM_UNAVAILABLE, 502)
 
@@ -1927,7 +1934,15 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
     # 这一份才是客户端手里的报文。
     client_stream = tap_svc.RawStream()
 
+    observed = stream_result.Observation()
+
+    def cancelled_before_stream():
+        gateway._record(key, ip, model or '', mapped or '', 200, 0, 0,
+                int((time.time() - started) * 1000), ua, gateway.CLIENT_DISCONNECTED, True,
+                stream_outcome='cancelled', effort=effort, protocol='responses', **account_fields)
+
     async def gen():
+        observed.started = True
         pending = ''
         translator = _StreamTranslator(
             model, resp_id, custom_tool_names=custom_tool_names, bridge=bridge,
@@ -1981,6 +1996,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                         continue
                     raw = line[5:].strip()
                     if not raw or raw == '[DONE]':
+                        if raw == '[DONE]':
+                            observed.done = True
                         continue
                     try:
                         obj = json.loads(raw)
@@ -1988,10 +2005,13 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                         continue
                     if not isinstance(obj, dict):
                         continue
+                    observed.frame(obj)
 
                     # 上游可能**中途**回 error 帧（形如 {"error":{...}}，无 choices）
                     err_obj = obj.get('error')
                     if isinstance(err_obj, dict) and not obj.get('choices'):
+                        if isinstance(obj.get('usage'), dict):
+                            translator.usage.update(obj['usage'])
                         msg = err_obj.get('message')
                         error_text = str(msg if msg else err_obj)[:500]
                         # 带上上游的 gateway_hint（可执行建议）。收尾时以
@@ -2033,6 +2053,9 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 for event in translator.finish(None, force=True):
                     client_stream.feed(event.decode('utf-8', 'ignore'))
                     yield event
+        except Exception as exc:
+            observed.failure = stream_result.exception_result(exc)
+            raise
         except (asyncio.CancelledError, GeneratorExit):
             # 客户端断开：Starlette 取消响应任务（CancelledError），或流被提前
             # aclose（GeneratorExit）。都不是上游故障，而是客户端先走了。
@@ -2041,8 +2064,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             raise
         finally:
             with gateway._shielded_cleanup():
-                await resp.aclose()
-                await client.aclose()
+                await stream_result.close(resp, client)
                 latency = int((time.time() - started) * 1000)
                 if error_text == gateway.CLIENT_DISCONNECTED:
                     logger.warning(
@@ -2060,6 +2082,7 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                     _as_int(usage.get('prompt_tokens')),
                     _as_int(usage.get('completion_tokens')),
                     latency, ua, error_text, True,
+                    stream_outcome=observed.result(error_text, gateway._usage_credit(usage)),
                     usage=usage, first_token=first_token_ms, first_frame=first_frame_ms,
                     effort=effort, protocol='responses', **account_fields,
                 )
@@ -2072,7 +2095,9 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                     trace_id=trace_id, client_response=client_stream.text() or None,
                 )
 
-    return StreamingResponse(gen(), status_code=200, media_type='text/event-stream')
+    return stream_result.ObservedResponse(
+        gen(), observed, resp, client, cancelled_before_stream,
+        status_code=200, media_type='text/event-stream')
 
 
 @router.post('/v1/responses')

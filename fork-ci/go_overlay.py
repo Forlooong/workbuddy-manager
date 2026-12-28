@@ -16,14 +16,15 @@ from dev.pack_upstream_src import _iter_files
 
 REQUIRED = {
     'pool': ('TestGateway401BackoffAndRecovery', 'TestGateway401PersistAndBoundaries',
-             'TestGateway401Window', 'TestGateway401ConcurrentRestart'),
+             'TestGateway401Window', 'TestGateway401ConcurrentRestart', 'TestFullPauseIndependent'),
     'server': ('TestGateway401Pool', 'TestGateway401Boundaries', 'TestGateway401ObservedPrefix',
                'TestGateway401Sanitized', 'TestGateway401InFlight', 'TestGateway401SingleRecovery',
-               'TestChatSessionDeadDisables'),
+               'TestChatSessionDeadDisables', 'TestTaskCoordination'),
     'upstream': ('TestGateway401Classification', 'TestTask429Cluster', 'TestTask429Window',
-                 'TestTask429State', 'TestTask429Concurrent'),
+                 'TestTask429State', 'TestTask429Concurrent', 'TestTaskLeaseExpiry'),
     'scheduler': ('TestTask429StopsChain', 'TestTask429BalanceOnly', 'TestTaskCheckinOnce',
-                  'TestTaskTravelOff', 'TestTask429PreRefresh', 'TestTask429Batch'),
+                  'TestTaskTravelOff', 'TestTask429PreRefresh', 'TestTask429Batch',
+                  'TestTaskPauseAtDispatch', 'TestActivityOffNoRewards'),
 }
 
 
@@ -73,13 +74,20 @@ def prepare_go(src):
     env['GIT_CEILING_DIRECTORIES'] = str(src.resolve().parent)
     apply = ['git', '-c', 'core.autocrlf=false', 'apply', '--whitespace=error']
     patched = pristine
-    for name in ('gateway401.patch', 'tasks429.patch'):
+    for name in ('gateway401.patch', 'tasks429.patch', 'runtime.patch'):
         patch = HERE / name
         subprocess.run([*apply, '--check', patch], cwd=src, env=env, check=True)
         subprocess.run([*apply, patch], cwd=src, env=env, check=True)
         previous, patched = patched, tree_id(src)
         require(patched != previous, f'{name} was not applied')
 
+    # Bind the runtime to the exact patched tree, excluding the stamp itself.
+    code = src / 'internal/server/coordination.go'
+    body = code.read_bytes()
+    require(body.count(b'var forkSource string') == 1, 'Missing runtime build marker')
+    code.write_bytes(body.replace(b'var forkSource string',
+                                  f'var forkSource = "{patched[:12]}"'.encode('ascii')))
+    patched = tree_id(src)
     env.update(GOWORK='off', GOENV='off', GOFLAGS='', CGO_ENABLED='0')
     subprocess.run(['go', 'mod', 'verify'], cwd=src, env=env, check=True)
     test_go(src, env)

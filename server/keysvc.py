@@ -10,7 +10,7 @@ import sqlite3
 import time
 
 from . import config, db
-from .custom import credit_ledger, daily_credit
+from .custom import credit_hold, credit_ledger, daily_credit
 from .custom.daily_credit import daily_credit_period, daily_credit_used  # public compatibility
 from .iputil import ip_matches
 
@@ -831,3 +831,4 @@ def touch(key: dict, ip: str, tokens: int = 0, credit: float | None = None, *, t
                     (day, tokens, tokens, day, key['id']))
             if charge:
                 credit_ledger.add(conn, key['id'], daily_credit_period(now)[0], charge)
+            credit_hold.settle(conn, key)

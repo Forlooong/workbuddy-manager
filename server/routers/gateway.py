@@ -16,7 +16,8 @@ from urllib.parse import urlsplit
 
 import anyio
 import httpx
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
+from ..custom import credit_hold, stream_result
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, db, iputil, keysvc, upstreamsvc
@@ -27,7 +28,7 @@ from ..routers.security import get_config as get_security_config
 
 logger = logging.getLogger('workbuddy.gateway')
 
-router = APIRouter(tags=['gateway'])
+router = APIRouter(dependencies=[Depends(credit_hold.lifetime, scope='request')], tags=['gateway'])
 
 # 客户端在流式响应中途断开时写进 request_logs.error 的原因（三条流式路径共用）。
 CLIENT_DISCONNECTED = 'client disconnected'
@@ -159,6 +160,14 @@ def _http_failure(resp, data: object, text: str | None = None) -> _UpstreamFailu
         if not 0 < seconds <= 86400:
             seconds = _retry_after_seconds(text)
         headers = _retry_after_header(seconds) or {}
+    elif status == 503 and isinstance(data, dict):
+        error = data.get('error')
+        if isinstance(error, dict) and error.get('code') in (
+                'upstream_gateway_paused', 'upstream_gateway_unauthorized',
+                'upstream_authorization_failed'):
+            supplied = str((getattr(resp, 'headers', None) or {}).get('retry-after', '')).strip()
+            if re.fullmatch(r'[0-9]{1,5}', supplied) and 0 < int(supplied) <= 86400:
+                headers['Retry-After'] = str(int(supplied))
     return _UpstreamFailure(status, data, text, headers)
 
 
@@ -174,10 +183,7 @@ async def _read_http_failure(resp, client, *, limit: int = 1 << 20) -> _Upstream
         pass
     finally:
         with _shielded_cleanup():
-            try:
-                await resp.aclose()
-            finally:
-                await client.aclose()
+            await stream_result.close(resp, client)
     text = raw.decode('utf-8', errors='replace')
     try:
         data = json.loads(text)
@@ -575,7 +581,7 @@ def _usage_credit(usage: dict | None) -> float | None:
         val = float(raw)
     except (TypeError, ValueError):
         return None
-    return val if val >= 0 else None
+    return val if math.isfinite(val) and val >= 0 else None
 
 
 def _usage_cache(usage: dict | None) -> tuple[int | None, int | None, int | None]:
@@ -746,7 +752,7 @@ def _account_fields(resp: object) -> dict:
 
 
 @db.recording_usage()
-def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, first_frame: int | None = None, usage: dict | None = None, effort: str | None = None, account: str | None = None, account_expected: bool = True, protocol: str = 'chat', task_id: str | None = None, task_status: str | None = None, settled: bool | None = None, count_usage: bool = False) -> None:
+def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, first_frame: int | None = None, usage: dict | None = None, effort: str | None = None, account: str | None = None, account_expected: bool = True, protocol: str = 'chat', task_id: str | None = None, task_status: str | None = None, settled: bool | None = None, count_usage: bool = False, stream_outcome: str | None = None) -> None:
     """记录调用日志与用量。
 
     credit 为上游返回的真实扣费（usage.credit）。None 表示上游没给，
@@ -813,6 +819,7 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
             latency_ms=latency,
             first_token_ms=first_token,
             first_frame_ms=first_frame,
+            stream_outcome=stream_outcome,
             ua=db._clean(ua, 512),
             error=db._clean(error, 500),
             stream=1 if stream else 0,
@@ -833,7 +840,6 @@ def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt:
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning('写入请求日志失败（不影响请求）: %s', exc)
-        return
 
     if key:
         try:
@@ -923,6 +929,8 @@ def _authorize(request: Request, model: str | None,
     # 因此校验失败时改写这一行为拦截（见下），放行时才落「已放行」。
     reason = keysvc.validate(key, ip, model, is_model_list=is_model_list,
                              mapped_model=mapped, video_task_read=video_task_read)
+    if not reason and not is_model_list and not video_task_read:
+        reason = credit_hold.reserve(request, key)
     if reason:
         # 状态码由 keysvc 决定，不再一律 403：一批客户端（DeepSeek Harness 等）
         # 把 401/403 统一显示成「API 密钥无效」，一律 403 会把「密钥版本不匹配」
@@ -1082,7 +1090,7 @@ def _upstream_for(key: dict | None, *, ip: str, model: str, mapped: str,
         return None, _oai_error(exc.public_message, 503, 'api_error', 'upstream_unavailable')
 
 
-def _scan_sse(pending: str, usage: dict) -> tuple[str, bool]:
+def _scan_sse(pending: str, usage: dict, observed=None) -> tuple[str, bool]:
     """扫描 SSE 文本片段：提取 usage，并判断是否已出现首个正文。
 
     返回 (未处理完的残留缓冲, 本次是否见到正文 delta)。
@@ -1097,6 +1105,8 @@ def _scan_sse(pending: str, usage: dict) -> tuple[str, bool]:
             continue
         payload = line[5:].strip()
         if not payload or payload == '[DONE]':
+            if observed and payload == '[DONE]':
+                observed.done = True
             continue
         try:
             obj = json.loads(payload)
@@ -1104,6 +1114,8 @@ def _scan_sse(pending: str, usage: dict) -> tuple[str, bool]:
             continue
         if not isinstance(obj, dict):
             continue
+        if observed:
+            observed.frame(obj)
         if isinstance(obj.get('usage'), dict):
             usage.update(obj['usage'])
         choices = obj.get('choices')
@@ -1671,11 +1683,17 @@ async def _chat(request: Request, upstream_path: str):
     try:
         req = client.build_request('POST', url, json=body, headers=up_headers)
         resp = await client.send(req, stream=True)
+    except asyncio.CancelledError:
+        await stream_result.close(client)
+        _record(key, ip, requested_model or '', mapped or '', 499, 0, 0,
+                int((time.time() - started) * 1000), ua, CLIENT_DISCONNECTED, True,
+                stream_outcome='cancelled', effort=effort, protocol='chat')
+        raise
     except Exception as exc:  # noqa: BLE001
         diagnostic = _upstream_diagnostic(exc, upstream)
-        await client.aclose()
+        await stream_result.close(client)
         latency = int((time.time() - started) * 1000)
-        _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, diagnostic, True, effort=effort,
+        _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, diagnostic, True, stream_outcome=stream_result.exception_result(exc), effort=effort,
                 account_expected=_account_expected_after_error(exc))
         return _unavailable_response()
 
@@ -1694,7 +1712,15 @@ async def _chat(request: Request, upstream_path: str):
     # （它只保留残缺的最后一行），照它入库会丢掉前面所有数据帧。
     raw_stream = tap_svc.RawStream()
 
+    observed = stream_result.Observation()
+
+    def cancelled_before_stream():
+        _record(key, ip, requested_model or '', mapped or '', status_code, 0, 0,
+                int((time.time() - started) * 1000), ua, CLIENT_DISCONNECTED, True,
+                stream_outcome='cancelled', effort=effort, protocol='chat', **account_fields)
+
     async def generator():
+        observed.started = True
         usage: dict = {}
         pending = ''
         error_text: str | None = None
@@ -1757,10 +1783,16 @@ async def _chat(request: Request, upstream_path: str):
                                   % idle_limit)
                     break
                 pending += piece
-                pending, saw_content = _scan_sse(pending, usage)
+                pending, saw_content = _scan_sse(pending, usage, observed)
+                if len(pending) > _FIRST_FRAME_BUF_MAX * 8:
+                    observed.failure = 'interrupted'
+                    pending = ""
                 if saw_content and first_token_ms is None:
                     first_token_ms = int((time.time() - started) * 1000)
                 yield chunk
+        except Exception as exc:
+            observed.failure = stream_result.exception_result(exc)
+            raise
         except (asyncio.CancelledError, GeneratorExit):
             # 客户端断开：Starlette 取消响应任务（CancelledError），或流被提前
             # aclose（GeneratorExit）。两者都不是上游故障，而是客户端先走了
@@ -1770,8 +1802,7 @@ async def _chat(request: Request, upstream_path: str):
             raise
         finally:
             with _shielded_cleanup():
-                await resp.aclose()
-                await client.aclose()
+                await stream_result.close(resp, client)
                 latency = int((time.time() - started) * 1000)
                 if error_text == CLIENT_DISCONNECTED:
                     # 写进服务端日志，让 `docker logs` 也能直接区分是谁断的；
@@ -1779,11 +1810,12 @@ async def _chat(request: Request, upstream_path: str):
                     logger.warning(
                         '客户端断开连接，已中止转发并关闭上游连接（model=%s，耗时 %dms）',
                         requested_model or mapped or '', latency)
-                pt = int(usage.get('prompt_tokens') or 0)
-                ct = int(usage.get('completion_tokens') or 0)
+                pt = stream_result.tokens(usage.get('prompt_tokens'))
+                ct = stream_result.tokens(usage.get('completion_tokens'))
                 _record(
                     key, ip, requested_model or '', mapped or '', status_code, pt, ct,
-                    latency, ua, error_text, True, usage=usage,
+                    latency, ua, error_text, True,
+                    stream_outcome=observed.result(error_text, _usage_credit(usage)), usage=usage,
                     first_token=first_token_ms, first_frame=first_frame_ms, effort=effort,
                     **account_fields,
                 )
@@ -1795,7 +1827,9 @@ async def _chat(request: Request, upstream_path: str):
                     upstream_body=body, upstream_headers=up_headers, trace_id=trace_id,
                 )
 
-    return StreamingResponse(generator(), status_code=status_code, media_type=content_type)
+    return stream_result.ObservedResponse(
+        generator(), observed, resp, client, cancelled_before_stream,
+        status_code=status_code, media_type=content_type)
 
 
 @router.post('/v1/chat/completions')

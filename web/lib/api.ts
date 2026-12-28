@@ -393,6 +393,9 @@ export const accountApi = {
       `/api/accounts/${encodeURIComponent(file)}/move${groupQs(upstreamId)}`,
       {to_upstream_id: toUpstreamId}),
   /** 临时禁用 / 启用账号（issue #21）：改文件名 + 触发上游重载。 */
+  setFullPause: (file: string, uid: string, paused: boolean, upstreamId?: number | null) =>
+    post<{ok: boolean; paused: boolean}>(
+      `/api/accounts/${encodeURIComponent(file)}/full-pause${groupQs(upstreamId)}`, {uid, paused}),
   setDisabled: (file: string, disabled: boolean, upstreamId?: number | null) =>
     post<{ok: boolean; file: string; disabled: boolean; changed: boolean;
           reload_triggered: boolean; message: string}>(

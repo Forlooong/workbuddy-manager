@@ -150,10 +150,13 @@ def list_logs(
     if ip:
         where.append('l.ip LIKE ?')
         args.append(f'%{ip}%')
+    success = ("l.status >= 200 AND l.status < 300 AND "
+               "(COALESCE(l.stream_outcome,'') IN ('complete','missing_usage') OR "
+               "(l.stream_outcome IS NULL AND (l.stream=0 OR COALESCE(l.error,'')='')))")
     if status == 'ok':
-        where.append('l.status >= 200 AND l.status < 300')
+        where.append('(' + success + ')')
     elif status == 'error':
-        where.append('(l.status < 200 OR l.status >= 300)')
+        where.append('NOT (' + success + ')')
     # 按账号筛选（uid8 或 none）。校验与 SQL 都在 account_filter_clause 里，
     # 这里只负责把条件接进查询——那是个纯函数，测试不经过 HTTP 就能覆盖到。
     account_sql, account_args = account_filter_clause(account)
@@ -192,6 +195,7 @@ def list_logs(
             # 与首字不同口径（不区分 role/推理/正文），所以单独给读端一列；
             # 同样是 NULL = 未采集（非流式、纯保活+[DONE] 的空流、旧记录）。
             'first_frame_ms': r['first_frame_ms'],
+            'stream_outcome': r['stream_outcome'],
             # 提示词缓存三段（issue #69）：NULL = 上游没给这三个字段（老上游），
             # 与「给了 0」不同 —— 界面据此显示「—」而不是 0%。
             'cache_hit_tokens': r['cache_hit_tokens'],

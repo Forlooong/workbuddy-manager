@@ -33,7 +33,8 @@ import logging
 import time
 import uuid
 
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
+from ..custom import credit_hold, stream_result
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .. import config, iputil, keysvc, upstreamsvc
@@ -48,7 +49,7 @@ from . import gateway, responses
 
 logger = logging.getLogger('workbuddy.anthropic')
 
-router = APIRouter(tags=['anthropic'])
+router = APIRouter(dependencies=[Depends(credit_hold.lifetime, scope='request')], tags=['anthropic'])
 
 # OpenAI finish_reason → Anthropic stop_reason
 _STOP_REASON = {
@@ -235,6 +236,8 @@ def _authorize(request: Request, model: str | None, *,
     # （没有 model 就无从判定版本），但停用/过期/配额/IP 这些照常校验。
     reason = keysvc.validate(key, ip, model, is_model_list=(model is None),
                              mapped_model=mapped)
+    if not reason and not request.url.path.endswith('/count_tokens'):
+        reason = credit_hold.reserve(request, key)
     if reason:
         # 与 gateway._authorize 同口径：状态码来自 keysvc，不再一律 403
         # （403 会被客户端显示成「API 密钥无效」，掩盖真实原因）。
@@ -1144,11 +1147,17 @@ async def messages(request: Request):
         if trace_id is None:
             payload = None
         resp = await client.send(req, stream=True)
+    except asyncio.CancelledError:
+        await stream_result.close(client)
+        gateway._record(key, ip, model or '', mapped or '', 499, 0, 0,
+                int((time.time() - started) * 1000), ua, gateway.CLIENT_DISCONNECTED, True,
+                stream_outcome='cancelled', effort=effort, protocol='anthropic')
+        raise
     except Exception as exc:  # noqa: BLE001
         diagnostic = gateway._upstream_diagnostic(exc, upstream)
-        await client.aclose()
+        await stream_result.close(client)
         latency = int((time.time() - started) * 1000)
-        gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, True,
+        gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, True, stream_outcome=stream_result.exception_result(exc),
                         account_expected=gateway._account_expected_after_error(exc), protocol='anthropic')
         return _err(gateway._UPSTREAM_UNAVAILABLE, 502, 'api_error')
 
@@ -1185,7 +1194,15 @@ async def messages(request: Request):
     # OpenAI 形态，这份才是客户端手里拿到的报文 —— 抓包页的「客户端视角」用它。
     client_stream = tap_svc.RawStream()
 
+    observed = stream_result.Observation()
+
+    def cancelled_before_stream():
+        gateway._record(key, ip, model or '', mapped or '', status_code, 0, 0,
+                int((time.time() - started) * 1000), ua, gateway.CLIENT_DISCONNECTED, True,
+                stream_outcome='cancelled', effort=effort, protocol='anthropic', **account_fields)
+
     async def gen():
+        observed.started = True
         usage: dict = {}
         pending = ''
         translator = _StreamTranslator(model, thinking=want_thinking)
@@ -1246,6 +1263,8 @@ async def messages(request: Request):
                         continue
                     raw = line[5:].strip()
                     if not raw or raw == '[DONE]':
+                        if raw == '[DONE]':
+                            observed.done = True
                         continue
                     try:
                         obj = json.loads(raw)
@@ -1253,6 +1272,10 @@ async def messages(request: Request):
                         continue
                     if not isinstance(obj, dict):
                         continue
+                    observed.frame(obj)
+                    frame_usage = obj.get('usage')
+                    if isinstance(frame_usage, dict):
+                        usage.update(frame_usage)
 
                     # 上游可能**中途**回一个 error 帧（形如 {"error":{...}}，没有
                     # choices）。整帧丢弃会让客户端只收到 message_start 加一个空
@@ -1271,9 +1294,6 @@ async def messages(request: Request):
                         abort = True
                         break
 
-                    frame_usage = obj.get('usage')
-                    if isinstance(frame_usage, dict):
-                        usage.update(frame_usage)
 
                     for event in translator.feed(obj):
                         client_stream.feed(event.decode('utf-8', 'ignore'))
@@ -1305,6 +1325,9 @@ async def messages(request: Request):
             for event in translator.finish(None, force=True):
                 client_stream.feed(event.decode('utf-8', 'ignore'))
                 yield event
+        except Exception as exc:
+            observed.failure = stream_result.exception_result(exc)
+            raise
         except (asyncio.CancelledError, GeneratorExit):
             # 客户端断开：Starlette 取消响应任务（CancelledError），或流被提前
             # aclose（GeneratorExit）。都不是上游故障，而是客户端先走了。
@@ -1313,8 +1336,7 @@ async def messages(request: Request):
             raise
         finally:
             with gateway._shielded_cleanup():
-                await resp.aclose()
-                await client.aclose()
+                await stream_result.close(resp, client)
                 latency = int((time.time() - started) * 1000)
                 if error_text == gateway.CLIENT_DISCONNECTED:
                     logger.warning(
@@ -1324,6 +1346,7 @@ async def messages(request: Request):
                     key, ip, model, mapped or '', status_code,
                     _as_int(usage.get('prompt_tokens')), _as_int(usage.get('completion_tokens')),
                     latency, ua, error_text, True,
+                    stream_outcome=observed.result(error_text, gateway._usage_credit(usage)),
                     usage=usage, first_token=first_token_ms, first_frame=first_frame_ms,
                     effort=effort, protocol='anthropic', **account_fields,
                 )
@@ -1337,7 +1360,9 @@ async def messages(request: Request):
                         trace_id=trace_id, client_response=client_stream.text() or None,
                     )
 
-    return StreamingResponse(gen(), status_code=200, media_type='text/event-stream')
+    return stream_result.ObservedResponse(
+        gen(), observed, resp, client, cancelled_before_stream,
+        status_code=200, media_type='text/event-stream')
 
 
 @router.post('/v1/messages/count_tokens')

@@ -16,6 +16,7 @@ from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Reques
 from fastapi.responses import StreamingResponse
 
 from .. import config, db, security, upstreamsvc
+from ..custom import task_gate
 from ..iputil import client_ip
 from ..services import (
     accountcache, accountorder, accountrisk, creditqueue, credits as creditsvc, dailyplan, desktopswitch,
@@ -890,6 +891,7 @@ async def list_accounts(upstream_id: int | None = Query(None),
         'pool_synced': synced,
         'pool_available': bool(status.get('connected')),
         'local_group_pool': local_group_pool,
+        'full_pause_supported': bool(not local_group_pool and (status.get('fork_runtime') or {}).get('coordination')),
         # 分组上下文：前端据此标注「本列表来自哪个分组」，并决定能否在这里
         # 管理账号（没有本地目录的分组只能看，不能加 / 移 / 删）。
         'upstream': {
@@ -1239,6 +1241,7 @@ async def auth_poll(
         region_msg = str(init_res.get('message') or '')
 
     # 自动签到（幂等，不阻断落盘）。CN 与 global 都支持，按账号 realm 选端点与请求头
+    auth_probe['_task_dir'] = str(_group_dir(group) or config.AUTH_DIR)
     code, message = await tencent.checkin(auth_probe, realm_of_result)
     db.add_checkin_log(
         str(result.get('uid', '')), str(result.get('nickname', '')),
@@ -1980,6 +1983,8 @@ def _checkin_block_reason(acc: dict, *, single: bool = False) -> str:
     #581 单号手动签到不改变转发和调度状态。批量与定时签到仍跳过停用账号。
     处于 cooling 但登录态仍有效的账号不拦截：签到本身可能帮助积分恢复。
     """
+    if task_gate.full_pause(acc):
+        return '账号已完全暂停'
     if not single and acc.get('disabled_by_panel'):
         return '账号已在本面板临时禁用，已跳过签到'
     if not single and acc.get('manual_disabled'):
@@ -3347,6 +3352,7 @@ async def account_clear_cooling(
         raise HTTPException(status_code=400, detail='该账号文件缺少 uid，无法定位上游状态')
 
     async with creditqueue.manual_change(group):
+        await task_gate.ensure_mutable(group, uid)
         ok, message, detail = await wb2api.force_clear_account_cooling(uid)
     if ok:
         # 冷却 / 限流状态变了：列表缓存作废，否则界面还显示「冷却中」（issue #444）。
@@ -3423,6 +3429,7 @@ async def account_force_cooling(
     # （贡献者的环境是 UTC，所以在 +08 才暴露；那条断言 '2099' 也只在 UTC 下绿。）
     until_formatted = target_dt.astimezone(datetime.timezone.utc).isoformat()
     async with creditqueue.manual_change(group):
+        await task_gate.ensure_mutable(group, uid)
         ok, message, detail = await wb2api.force_set_account_cooling(uid, until_formatted, reason)
     if not ok:
         raise HTTPException(status_code=400, detail=message)
@@ -3557,11 +3564,22 @@ async def account_move(
             detail=(f'目标分组「{dst["name"]}」里已有同名文件 {src_path.name}；'
                     '请先处理它（改名或删除）再移动，避免覆盖掉那份凭据'),
         )
-    try:
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src_path), str(dst_path))
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail=f'移动失败：{exc}') from exc
+    async with creditqueue.manual_change(src):
+        try:
+            raw = json.loads(src_path.read_text(encoding='utf-8'))
+            moving = str((raw.get('account') or {}).get('uid') or '')
+        except (ValueError, OSError, AttributeError):
+            moving = ''
+        await task_gate.ensure_mutable(src, moving)
+        if moving and task_gate.paused(dst_dir, moving):
+            raise HTTPException(409, '请先解除目标分组中的完全暂停')
+        try:
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            if dst_path.exists():
+                raise HTTPException(409, '目标分组已有同名文件')
+            shutil.move(str(src_path), str(dst_path))
+        except OSError as exc:
+            raise HTTPException(status_code=500, detail=f'移动失败：{exc}') from exc
 
     uid = ''
     try:
@@ -3694,6 +3712,8 @@ async def _apply_account_disabled_locked(
     except Exception:  # noqa: BLE001
         uid = ''
 
+    if uid and (task_gate.paused(base_dir, uid) or reason == task_gate.REASON):
+        raise HTTPException(409, '请使用完全暂停的专用操作')
     reloaded = False
     bit_msg = ''
     bit_code = 'skipped'
@@ -3704,6 +3724,8 @@ async def _apply_account_disabled_locked(
             ok, bit_msg, bit_code = await wb2api.set_manual_disabled(
                 uid, True, reason, base_url=group['base_url'],
                 api_key=upstreamsvc.forward_api_key(group))
+            if bit_code == 'state_conflict':
+                raise HTTPException(409, '请先解除完全暂停')
             if ok:
                 creditqueue.note_manual_change(group, uid, True)
                 _invalidate_account_cache(group)
@@ -3743,6 +3765,8 @@ async def _apply_account_disabled_locked(
             api_key = upstreamsvc.forward_api_key(group)
             ok, bit_msg, bit_code = await wb2api.set_manual_disabled(
                 uid, False, base_url=base_url, api_key=api_key)
+            if bit_code == 'state_conflict':
+                raise HTTPException(409, '请先解除完全暂停')
             if ok:
                 creditqueue.note_manual_change(group, uid, False)
                 # 「启用」要清的是**两位**，上面那步只清了 manual_disabled。
@@ -3826,6 +3850,42 @@ async def _apply_account_disabled_locked(
                else ('；请手动重启上游以生效' if result.get('changed') else ''))
         ),
     }
+
+
+@router.post('/accounts/{filename}/full-pause')
+async def account_full_pause(filename: str, body: dict = Body(...),
+                             upstream_id: int | None = Query(None),
+                             user: dict = Depends(security.require_admin)) -> dict:
+    value = body.get('paused')
+    if type(value) is not bool:
+        raise HTTPException(400, 'paused 必须是布尔值')
+    group = _group(upstream_id)
+    directory = _require_dir(group)
+    async with creditqueue.manual_change(group):
+        try:
+            raw = wb2api.read_account_file(filename, directory)
+        except (ValueError, OSError) as exc:
+            raise HTTPException(409, '账号文件不可用，请刷新列表') from exc
+        uid = str((raw.get('account') or {}).get('uid') or '').strip()
+        if not uid or uid != str(body.get('uid') or ''):
+            raise HTTPException(409, '账号已变更，请刷新后重试')
+        try:
+            result = await task_gate.exchange(group, {
+                'op': 'pause_all' if value else 'resume_all', 'uid': uid})
+        except task_gate.Conflict as exc:
+            raise HTTPException(409, '账号不可用或已有其他停用状态') from exc
+        except task_gate.Unavailable as exc:
+            raise HTTPException(503, '无法确认操作结果，请刷新后核对') from exc
+        if not result or result.get('ok') is not True or result.get('paused') is not value:
+            raise HTTPException(503, '当前上游不支持完全暂停')
+        task_gate.remember(directory, uid, value)
+        creditqueue.note_manual_change(group, uid, value)
+        creditsvc.invalidate(uid)
+        _invalidate_account_cache(group)
+        from . import poolbalance
+        poolbalance._cached_at = 0.0
+    security.audit(user, 'account.full_pause', '', f'paused={value}')
+    return {'ok': True, 'paused': value}
 
 
 @router.post('/accounts/{filename}/disabled')

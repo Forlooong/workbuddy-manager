@@ -206,7 +206,8 @@ async def refresh_all(force: bool = False, now: int | None = None) -> dict:
         # 面板停用（改名）的账号不续期：它已退出账号池，用户明确表示不用它。
         # 但**状态位停用（manual_disabled）要照常续期**——那条路的语义是
         # 「只摘对话流量，凭证与积分保持活跃」（issue #45）。
-        if acct.get('disabled_by_panel'):
+        from ..custom import task_gate
+        if acct.get('disabled_by_panel') or task_gate.paused(base_dir, acct.get('uid')):
             stats['skipped'] += 1
             continue
         # 注意：`skip_tasks` 只跳过**成长任务**（签到/旅行/活跃等），不跳过

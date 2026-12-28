@@ -1,0 +1,448 @@
+"""Fork safeguards. All upstream responses are local fixtures."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from email.utils import formatdate
+import json
+from pathlib import Path
+import tempfile
+import time
+from types import SimpleNamespace
+import unittest
+from unittest import mock
+
+import httpx
+from fastapi import FastAPI, HTTPException
+from fastapi.testclient import TestClient
+
+from server import config, db, keysvc, security
+from server.custom import credit_hold, diagnostics, stream_result, task_gate
+from server.routers import accounts, anthropic, gateway, logs, media, responses
+from server.services import accountrisk, credits, tencent
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        self.tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(mock.patch.object(config, 'DB_PATH', Path(self.tmp) / 'sample.db'))
+        self.enterContext(mock.patch.object(db, '_conn', None))
+        self.addCleanup(db.connect().close)
+        self.app = FastAPI()
+        for router in (gateway.router, anthropic.router, responses.router, media.router,
+                       diagnostics.router, logs.router):
+            self.app.include_router(router)
+        self.app.dependency_overrides[security.current_user] = lambda: {'username': 'admin', 'role': 'admin'}
+        self.client = TestClient(self.app)
+        self.addCleanup(self.client.close)
+        self.key = keysvc.create_key('fixture', daily_quota_credit=20)
+        self.headers = {'Authorization': 'Bearer ' + self.key['key']}
+
+    def pending(self):
+        return db.query_one('SELECT count(*) AS n FROM credit_inflight')['n']
+
+    def used(self):
+        return keysvc.daily_credit_used(self.key['id'])
+
+
+class CreditGuard(Fixture):
+    def test_parallel_admission_and_exact_settlement(self):
+        keysvc.touch(self.key, '127.0.0.1', 1, 19.5)
+        requests = [(SimpleNamespace(scope={}), dict(self.key)) for _ in range(12)]
+        with ThreadPoolExecutor(max_workers=12) as workers:
+            results = list(workers.map(lambda pair: credit_hold.reserve(*pair), requests))
+        self.assertEqual(results.count(None), 1)
+        self.assertEqual({r.code for r in results if r}, {'daily_credit_inflight'})
+        self.assertEqual(self.used(), 19.5)
+        req, key = requests[results.index(None)]
+        self.assertEqual(self.pending(), 1)
+        keysvc.touch(key, '127.0.0.1', 100, .25)
+        self.assertEqual(self.pending(), 0)
+        credit_hold.release(req.scope)
+        self.assertEqual(self.used(), 19.75)
+        self.assertIsNone(credit_hold.reserve(req, key))
+        self.assertEqual(self.client.get('/v1/usage', headers=self.headers).status_code, 200)
+        credit_hold.release(req.scope)
+
+    def test_inflight_across_midnight_expiry_and_rollback(self):
+        epoch = datetime.fromisoformat('2020-11-03T15:59:59+00:00').timestamp()
+        req = SimpleNamespace(scope={})
+        with mock.patch.object(time, 'time', return_value=epoch):
+            keysvc.touch(self.key, '127.0.0.1', 2, 19.8)
+            self.assertIsNone(credit_hold.reserve(req, self.key))
+        with mock.patch.object(time, 'time', return_value=epoch + 5):
+            keysvc.touch(self.key, '127.0.0.1', 1, 1.23)
+            self.assertAlmostEqual(self.used(), 1.23)
+            self.assertEqual(self.pending(), 0)
+            self.assertIsNone(credit_hold.reserve(SimpleNamespace(scope={}), self.key))
+        self.assertIsNone(credit_hold.reserve(SimpleNamespace(scope={}), self.key))
+        self.assertEqual(self.pending(), 1)
+        db.execute("""CREATE TRIGGER fail BEFORE INSERT ON api_key_daily_credit
+                       BEGIN SELECT RAISE(ABORT,'test'); END""")
+        with self.assertRaises(Exception):
+            keysvc.touch(self.key, '127.0.0.1', 1, 1)
+        self.assertEqual(self.pending(), 1)
+
+    def test_daily_check_and_incomplete_or_deleted_logs_never_repair(self):
+        today = datetime.now(diagnostics.DAILY_TIMEZONE).date()
+        gateway._record(self.key, '127.0.0.1', 'm', 'm', 200, 200000, 2, 8, None, None, True,
+                        first_token=123, usage={'credit': 2.5, 'prompt_cache_hit_tokens': 190000})
+        gateway._record(self.key, '127.0.0.1', 'm', 'm', 200, 20, 2, 8, None, None, True,
+                        first_token=14, stream_outcome='missing_usage')
+        self.assertEqual(diagnostics.reconcile(today)['incomplete'], 1)
+        stats = diagnostics.stats()
+        self.assertEqual(stats['missing'], 1)
+        self.assertEqual(stats['long']['first_token_p95'], 123)
+        self.assertEqual(stats['short']['count'], 1)
+        self.assertEqual(stats['long']['hit_rate'], 95)
+        db.execute('DELETE FROM request_logs')
+        self.assertEqual(diagnostics.reconcile(today)['mismatches'], 1)
+        self.assertEqual(self.used(), 2.5)
+        with mock.patch.object(db, 'add_request_log', side_effect=RuntimeError):
+            gateway._record(self.key, '127.0.0.1', 'm', 'm', 200, 1, 1, 1, None, None, True, credit=1)
+        self.assertEqual(self.used(), 3.5)
+        self.assertEqual(diagnostics.reconcile(today)['incomplete'], 1)
+
+    def test_runtime_is_admin_only_and_whitelisted(self):
+        self.app.dependency_overrides[security.current_user] = lambda: {'role': 'viewer'}
+        with mock.patch.object(security, 'load_users', return_value={}):
+            self.assertIn(self.client.get('/api/logs/runtime').status_code, (401, 403))
+        self.app.dependency_overrides[security.require_admin] = lambda: {'role': 'admin'}
+        self.assertIsNone(diagnostics.runtime({'connected': True}))
+        fake = {'connected': True, 'fork_runtime': {
+            'tasks429': 2, 'source': 'abcdef123456', 'schedule': {'activity': False, 'extra': 'sensitive'},
+            'gateway401': 1, 'unknown': 'sensitive'}, 'accounts': ['sensitive']}
+        with mock.patch.object(diagnostics.wb2api, 'get_status', return_value=fake):
+            r = self.client.get('/api/logs/runtime')
+        self.assertEqual(r.status_code, 200)
+        self.assertNotIn('sensitive', r.text)
+        self.assertEqual(r.json()['go']['schedule'], {'activity': False})
+
+
+class Wire:
+    def __init__(self, payload=b'', status=200, **headers):
+        self.payload = payload
+        self.status_code = status
+        self.headers = httpx.Headers(headers)
+        self.text = self.payload.decode() if isinstance(payload, bytes) else ''
+        self.calls = self.closed = 0
+        self.raise_on_close = self.fail = False
+
+    def build_request(self, *a, **kw):
+        return object()
+
+    async def send(self, req, **kwargs):
+        self.calls += 1
+        if self.fail:
+            raise httpx.ConnectTimeout('fixture')
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        pass
+
+    async def post(self, *args, **kwargs):
+        self.calls += 1
+        return self
+
+    def json(self):
+        return json.loads(self.text)
+
+    async def aiter_bytes(self):
+        if isinstance(self.payload, Exception):
+            raise self.payload
+        yield self.payload[:12]
+        yield self.payload[12:]
+
+    async def aclose(self):
+        self.closed += 1
+        if self.raise_on_close:
+            raise RuntimeError('fixture')
+
+
+CONTENT = b'data: {"choices":[{"delta":{"content":"yes"}}]}\n\n'
+FEE = b'data: {"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":2,"credit":0.75}}\n\n'
+DONE = b'data: [DONE]\n\n'
+PATHS = {
+    '/v1/chat/completions': {'messages': [{'role': 'user', 'content': 'test'}]},
+    '/v1/messages': {'max_tokens': 5, 'messages': [{'role': 'user', 'content': 'test'}]},
+    '/v1/responses': {'input': 'test'},
+}
+
+
+class StreamGuard(Fixture):
+    def send(self, path, wire, stream=True):
+        with mock.patch.object(gateway.grouppool, 'upstream_client', return_value=wire):
+            return self.client.post(path, headers=self.headers, json={
+                'stream': stream, 'model': 'glm-5.2', **PATHS[path]})
+
+    def test_protective_503_only(self):
+        for path in PATHS:
+            for stream in [False, True]:
+                for code, expected in [('upstream_gateway_paused', '35'), ('unrelated', None)]:
+                    with self.subTest(path=path, stream=stream, code=code):
+                        body = {'error': {'code': code, 'message': 'wait 35 seconds'}}
+                        wire = Wire(json.dumps(body).encode(), 503, **{'retry-after': '35'})
+                        wire.raise_on_close = True
+                        r = self.send(path, wire, stream)
+                        self.assertEqual(r.status_code, 503)
+                        self.assertEqual(r.headers.get('retry-after'), expected)
+                        self.assertIn('35', r.text)
+                        self.assertEqual(self.pending(), 0)
+        for value in ('0', '1.2', '86401', '-1'):
+            wire = Wire(b'', 503, **{'retry-after': value})
+            self.assertFalse(gateway._http_failure(wire, {'error': {'code': 'upstream_gateway_paused'}}).headers)
+
+    def test_stream_outcomes_and_closing_all_protocols(self):
+        for path in PATHS:
+            for data, outcome in [
+                (CONTENT + FEE + DONE, 'complete'),
+                (CONTENT + DONE, 'missing_usage'),
+                (CONTENT, 'interrupted'),
+                (CONTENT + b'data: {"error":{"code":"upstream_truncated"}}\n\n' + DONE, 'interrupted'),
+                (CONTENT + b'data: {"error":{"message":"oops"}}\n\n' + DONE, 'stream_error'),
+                (DONE, 'empty'),
+            ]:
+                with self.subTest(path=path, outcome=outcome):
+                    wire = Wire(data)
+                    wire.raise_on_close = True
+                    r = self.send(path, wire)
+                    self.assertEqual(r.status_code, 200)
+                    if path.endswith('completions'):
+                        self.assertEqual(r.content, data)
+                    record = db.query_one('SELECT status,stream_outcome FROM request_logs ORDER BY id DESC')
+                    self.assertEqual(record['status'], 200)
+                    self.assertEqual(record['stream_outcome'], outcome)
+                    self.assertEqual(self.pending(), 0)
+                    self.assertEqual(wire.calls, 1)
+                    self.assertEqual(wire.closed, 2)
+        self.assertAlmostEqual(self.used(), 2.25)
+        response = self.client.get('/api/logs?status=error')
+        self.assertEqual(response.json()['total'], 12)
+
+    def test_same_frame_fee_and_error_settles_once(self):
+        data = CONTENT + b'data: {"error":{"message":"partial"},"usage":{"credit":0.625}}\n\n' + DONE
+        for path in PATHS:
+            self.send(path, Wire(data))
+            row = db.query_one('SELECT credit,stream_outcome FROM request_logs ORDER BY id DESC')
+            self.assertEqual(row['credit'], .625)
+            self.assertEqual(row['stream_outcome'], 'stream_error')
+        self.assertAlmostEqual(self.used(), .625 * 3)
+
+    def test_init_and_stream_timeout_release(self):
+        for path in PATHS:
+            wire = Wire()
+            wire.fail = True
+            resp = self.send(path, wire)
+            self.assertEqual(resp.status_code, 502)
+            self.assertEqual(self.pending(), 0)
+            with self.assertRaises(Exception):
+                self.send(path, Wire(httpx.ReadTimeout('test')))
+            self.assertEqual(self.pending(), 0)
+            self.assertEqual(db.query_one('SELECT stream_outcome FROM request_logs ORDER BY id DESC')[0], 'timeout')
+
+        self.assertEqual(diagnostics.stats()['outcomes']['timeout'], 6)
+
+    def test_no_iteration_and_disconnect_before_first_chunk(self):
+        async def check(path, fail_at):
+            body = json.dumps({'stream': True, 'model': 'glm-5.2', **PATHS[path]}).encode()
+            scope = {'type': 'http', 'asgi': {'version': '3.0', 'spec_version': '2.4'},
+                     'method': 'POST', 'http_version': '1.1', 'path': path, 'scheme': 'http',
+                     'headers': [(b'content-type', b'application/json'),
+                                 (b'authorization', self.headers['Authorization'].encode())],
+                     'query_string': b'', 'client': ('127.0.0.1', 9999)}
+            sent = False
+
+            async def receive():
+                nonlocal sent
+                if sent:
+                    await asyncio.Event().wait()
+                sent = True
+                return {'type': 'http.request', 'body': body, 'more_body': False}
+
+            async def send(msg):
+                if msg['type'] == fail_at:
+                    self.assertEqual(self.pending(), 1)
+                    raise OSError('disconnected')
+
+            wire = Wire(CONTENT + FEE + DONE)
+            with mock.patch.object(gateway.grouppool, 'upstream_client', return_value=wire):
+                with self.assertRaises(Exception):
+                    await self.app(scope, receive, send)
+            self.assertEqual(self.pending(), 0)
+            self.assertEqual(wire.closed, 2)
+            self.assertEqual(db.query_one('SELECT stream_outcome FROM request_logs ORDER BY id DESC')[0], 'cancelled')
+
+        for path in PATHS:
+            for event in ('http.response.start', 'http.response.body'):
+                with self.subTest(path=path, event=event):
+                    asyncio.run(check(path, event))
+
+
+class CoordinationWire(Fixture):
+    def test_only_advertised_coordinator_receives_requests(self):
+        group = {'is_default': True, 'base_url': 'http://localhost/', 'api_key': 'fixture'}
+        observed = []
+        active = False
+
+        def serve(req):
+            self.assertEqual(req.headers['Authorization'], 'Bearer fixture')
+            observed.append(req.url.path)
+            if req.url.path == '/status':
+                return httpx.Response(200, json={'fork_runtime': {'coordination': active}})
+            self.assertEqual(req.url.path, '/admin/task-coordination')
+            self.assertEqual(set(json.loads(req.content)), {'op', 'uid'})
+            return httpx.Response(200, json={'lease': '42'})
+
+        def client(*args, **kwargs):
+            return httpx.AsyncClient(transport=httpx.MockTransport(serve))
+
+        with mock.patch.object(config, 'http_client', side_effect=client):
+            request = {'op': 'checkin', 'uid': 'fixture'}
+            self.assertIsNone(asyncio.run(task_gate.exchange(group, request)))
+            active = True
+            self.assertEqual(asyncio.run(task_gate.exchange(group, request)), {'lease': '42'})
+            self.assertEqual(observed, ['/status', '/status', '/admin/task-coordination'])
+
+
+class TaskGuard(Fixture):
+    def setUp(self):
+        super().setUp()
+        self.directory = Path(self.tmp) / 'group'
+        self.directory.mkdir()
+        self.uid = 'fixture-user'
+        self.raw = {'account': {'uid': self.uid}, 'auth': {'accessToken': 'fixture', 'realm': 'cn'}}
+        self.auth = accounts._auth_dict(self.raw, self.directory)
+        self.group = {'id': 0, 'auth_dir': str(self.directory), 'is_default': True, 'base_url': 'http://localhost'}
+        self.enterContext(mock.patch.object(accounts, '_group', return_value=self.group))
+        self.enterContext(mock.patch.object(accountrisk, '_group', return_value=self.group))
+        self.enterContext(mock.patch.object(accounts, '_load', return_value=self.raw))
+        self.enterContext(mock.patch.object(accounts.wb2api, 'read_account_file', return_value=self.raw))
+        self.enterContext(mock.patch.object(accounts.wb2api, 'list_auth_accounts', return_value=[
+            {'uid': self.uid, 'file': 'fixture.json'}]))
+        self.enterContext(mock.patch.object(accounts.wb2api, 'get_status', return_value={'connected': True, 'accounts': []}))
+        self.wire = Wire(b'private payload', 429, **{'retry-after': '45000'})
+        self.local = self.enterContext(mock.patch.object(config, 'http_client', return_value=self.wire))
+        self.feedback = []
+        self.state = {'lease': '1'}
+
+        async def exchange(group, payload):
+            self.assertEqual(group, self.group)
+            self.assertEqual(self.uid, payload['uid'])
+            self.feedback.append(payload)
+            if payload['op'] == 'finish':
+                return {'ok': True}
+            if payload['op'] in ('pause_all', 'resume_all'):
+                return {'ok': True, 'paused': payload['op'] == 'pause_all'}
+            return self.state
+
+        self.gate = self.enterContext(mock.patch.object(task_gate, 'exchange', side_effect=exchange))
+        credits.invalidate(self.uid)
+        self.addCleanup(credits.invalidate, self.uid)
+
+    def test_manual_batch_login_personal_and_enterprise_429(self):
+        self.enterContext(mock.patch.object(tencent, 'poll_login', return_value={
+            'status': 'ready', 'uid': self.uid, 'access_token': 'fixture', 'realm': 'cn'}))
+        self.enterContext(mock.patch.object(accounts, '_finish_and_revive', return_value={'status': 'ready'}))
+        self.enterContext(mock.patch.object(accounts, '_provisioned_states', {}))
+        asyncio.run(accounts.account_checkin('fixture.json'))
+        asyncio.run(accounts.checkin_all())
+        asyncio.run(accounts.auth_poll('fixture-state'))
+        asyncio.run(accounts.account_credits('fixture.json', force=True))
+        asyncio.run(accounts.query_account_credits(None, force=True))
+        asyncio.run(tencent.fetch_credits(dict(self.auth, enterprise_id='fixture')))
+        self.assertEqual(self.wire.calls, 6)
+        self.assertEqual(len(self.feedback), 12)
+        self.assertEqual([x['op'] for x in self.feedback[::2]], ['checkin']*3 + ['balance']*3)
+        for x in self.feedback[1::2]:
+            self.assertEqual((x['op'], x['result'], x['wait']), ('finish', 'limited', 45000))
+        self.assertNotIn('private payload', repr(self.feedback))
+        self.assertNotIn('access_token', repr(self.feedback))
+
+    def test_pause_between_balance_paths_stops_fallback(self):
+        async def first(*args, **kwargs):
+            task_gate.remember(self.directory, self.uid, True)
+            return httpx.Response(404)
+
+        with mock.patch.object(self.wire, 'post', side_effect=first) as post, \
+                mock.patch.object(tencent, 'billing_paths', return_value=['/one', '/two']):
+            self.assertFalse(asyncio.run(tencent.fetch_credits(self.auth))[0])
+            self.assertEqual(post.await_count, 1)
+            self.assertEqual(self.feedback[-1]['result'], 'failed')
+
+    def test_wait_done_and_coordinator_failure_block_without_dispatch(self):
+        self.state = {'wait': 333}
+        self.assertEqual(asyncio.run(accounts.account_checkin('fixture.json'))['code'], 429)
+        self.assertIn('333', asyncio.run(accounts.account_credits('fixture.json', True))['message'])
+        self.state = {'done': True}
+        self.assertEqual(asyncio.run(tencent.checkin(self.auth))[0], 10001)
+        self.gate.side_effect = task_gate.Unavailable()
+        self.assertFalse(asyncio.run(tencent.fetch_credits(self.auth))[0])
+        self.assertEqual(self.wire.calls, 0)
+
+    def test_full_pause_survives_status_outage_and_cannot_be_cleared_by_legacy_action(self):
+        body = {'uid': self.uid, 'paused': True}
+        with mock.patch.object(security, 'audit'):
+            asyncio.run(accounts.account_full_pause('fixture.json', body))
+            self.assertTrue(task_gate.paused(self.directory, self.uid))
+            self.assertTrue(accountrisk.paused_cached(self.uid, self.directory))
+            self.assertFalse(asyncio.run(accounts.account_checkin('fixture.json'))['ok'])
+            self.assertFalse(asyncio.run(accounts.account_credits('fixture.json', True))['ok'])
+            self.assertFalse(asyncio.run(tencent.refresh_token(dict(self.auth, refresh_token='fixture')))[0])
+            self.assertFalse(asyncio.run(tencent.refresh_token(dict(
+                self.auth, refresh_token='fixture', _risk_cached=True)))[0])
+            self.assertEqual(self.wire.calls, 0)
+            with mock.patch.object(accounts.wb2api, 'read_account_file_any', return_value=self.raw):
+                with self.assertRaises(HTTPException):
+                    asyncio.run(accounts.account_set_disabled('fixture.json', {'disabled': False}))
+            asyncio.run(accounts.account_full_pause('fixture.json', dict(body, paused=False)))
+        self.assertFalse(task_gate.paused(self.directory, self.uid))
+        self.assertFalse(accounts._checkin_block_reason({'manual_disabled': True}, single=True))
+        self.assertTrue(accounts._checkin_block_reason(
+            {'manual_disabled': True, 'manual_reason': task_gate.REASON}, single=True))
+        self.wire.status_code = 200
+        self.wire.text = '{"code":0}'
+        self.assertEqual(asyncio.run(tencent.checkin(self.auth))[0], 0)
+        self.assertEqual(self.feedback[-1]['result'], 'success')
+
+    def test_pause_protects_cooling_state_and_moves(self):
+        task_gate.remember(self.directory, self.uid, True)
+        state = Path(self.tmp) / 'fixture-state.json'
+        value = {'accounts': {self.uid: {'manual_disabled': True, 'manual_reason': task_gate.REASON}}}
+        state.write_text(json.dumps(value), encoding='utf8')
+        wb = accounts.wb2api
+        with mock.patch.object(wb, 'read_account_file_any', return_value=self.raw), \
+                mock.patch.object(wb, 'upstream_state_file', return_value=state), \
+                mock.patch.object(wb, '_set_upstream_running') as stop:
+            with self.assertRaises(HTTPException):
+                asyncio.run(accounts.account_force_cooling('fixture.json', {'duration_seconds': 120}))
+            stop.assert_not_called()
+            with self.assertRaises(ValueError):
+                wb.set_account_cooling_state(self.uid, '2099-01-01T00:00:00+00:00')
+            self.assertEqual(json.loads(state.read_bytes()), value)
+        dst = Path(self.tmp) / 'other'
+        dst.mkdir()
+        src = self.directory / 'workbuddy-fixture.json'
+        src.write_text(json.dumps(self.raw), encoding='utf8')
+        with mock.patch.object(accounts, '_group', side_effect=[self.group, dict(
+                self.group, id=1, name='other', auth_dir=str(dst))]):
+            with self.assertRaises(HTTPException) as result:
+                asyncio.run(accounts.account_move(src.name, {'to_upstream_id': 1}))
+            self.assertEqual(result.exception.status_code, 409)
+            self.assertTrue(src.is_file())
+            self.assertFalse((dst / src.name).exists())
+
+    def test_retry_after_http_date_and_cancel_release(self):
+        self.wire.text = '{"retry_policy":{"retry_after":38700}}'
+        self.wire.headers.clear()
+        asyncio.run(tencent.fetch_credits(self.auth))
+        self.assertEqual(self.feedback[-1]['wait'], 38700)
+        self.wire.text = ''
+        self.wire.headers['retry-after'] = formatdate(time.time() + 7200, usegmt=True)
+        asyncio.run(tencent.fetch_credits(self.auth))
+        self.assertTrue(7199 <= self.feedback[-1]['wait'] <= 7200)
+        self.wire.post = mock.AsyncMock(side_effect=asyncio.CancelledError)
+        with self.assertRaises(asyncio.CancelledError):
+            asyncio.run(tencent.checkin(self.auth))
+        self.assertEqual(self.feedback[-1]['result'], 'failed')

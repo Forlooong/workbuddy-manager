@@ -23,6 +23,7 @@ from typing import Any
 import httpx
 
 from .. import config
+from ..custom import task_gate
 from .realm import (
     CN,
     GLOBAL,
@@ -783,6 +784,14 @@ def is_already_checkin_message(code: int, message: str = '') -> bool:
     return any(m in msg for m in _ALREADY_CHECKIN_MARKERS)
 
 
+def _ensure_task_active(auth):
+    if isinstance(auth, dict):
+        directory = auth.get('_risk_auth_dir') or auth.get('_task_dir')
+        if directory and task_gate.paused(directory, auth.get('uid')):
+            raise RuntimeError('账号已完全暂停')
+
+
+@task_gate.coordinated('checkin')
 async def checkin(access_token: str | dict, realm: Realm = CN) -> tuple[int, str]:
     """每日签到。10001 = 今日已签到，属正常幂等。
 
@@ -801,11 +810,14 @@ async def checkin(access_token: str | dict, realm: Realm = CN) -> tuple[int, str
         return -2, '该账号不支持签到，已跳过'
     try:
         async with _account_http_client(access_token if isinstance(access_token, dict) else {}) as client:
+            _ensure_task_active(access_token)
             resp = await client.post(
                 f'{billing_base(realm)}{billing_paths(realm, "daily-checkin")[0]}',
                 json={},
                 headers=checkin_headers(realm, access_token),
             )
+        if message := task_gate.limited(resp):
+            return 429, message
         code, _ = _envelope(resp)
         if code == 0:
             return 0, '签到成功'
@@ -927,6 +939,7 @@ def _credit_envelope(resp: httpx.Response) -> tuple[int, Any]:
     return code, data
 
 
+@task_gate.coordinated('balance')
 async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list[dict]]:
     """查询账号**实时**积分余额与各套餐到期时间。
 
@@ -987,12 +1000,15 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
         resp = None
         async with _account_http_client(auth) as client:
             for path in billing_paths(realm, 'user-resource'):
+                _ensure_task_active(auth)
                 resp = await client.post(
                     f'{billing_base(realm)}{path}', json=body, headers=hdr
                 )
                 if resp.status_code != 404:
                     break
         assert resp is not None
+        if message := task_gate.limited(resp):
+            return False, None, message, []
         code, data = _credit_envelope(resp)
         if code != 0 or not data:
             return False, None, f'查询失败 code={code}', []
@@ -1064,9 +1080,12 @@ async def _fetch_enterprise_credits(
     path = '/v2/billing/meter/get-enterprise-user-usage'
     try:
         async with _account_http_client(auth) as client:
+            _ensure_task_active(auth)
             resp = await client.post(
                 f'{billing_base(realm)}{path}', json={}, headers=hdr
             )
+        if message := task_gate.limited(resp):
+            return False, None, message, []
         code, data = _credit_envelope(resp)
         if code != 0 or not isinstance(data, dict):
             return False, None, f'企业额度查询失败 code={code}', []

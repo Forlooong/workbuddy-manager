@@ -18,6 +18,7 @@ import logging
 
 from . import config, db, inflight, logsetup, redpacket, security, staticmime
 from .iputil import client_ip
+from .custom import diagnostics
 from .stdio_utf8 import force_utf8_stdio
 from .routers import (
     accounts, accountrisk as accountrisk_router, anthropic, auth, balance, gateway, keys, logs,
@@ -124,9 +125,11 @@ def _start_services() -> None:
     # 自动更新：按「设置 → 更新」里的开关与时间窗定时检测并执行一键更新。
     # 默认关闭；真正的更新仍走 updater.start_update（与按钮同一条路）。
     autoupdate.start_scheduler()
+    diagnostics.start()
 
 
 async def _stop_services() -> None:
+    await diagnostics.stop()
     dbmaintenance.stop_scheduler()
     tasklog.stop_collector()
     accountrisk.stop()
@@ -587,6 +590,7 @@ app.include_router(redpackets.router)
 # 抽奖：**公开端点**（收到链接的人不需要账号），单独挂便于区分边界
 app.include_router(redpackets.claim_router)
 app.include_router(logs.router)
+app.include_router(diagnostics.router)
 # 调用抓包（Trace Tap）：把每次调用的完整上下文留在面板里回放与对比，
 # 与请求日志是两套数据（见 services/tap.py 的模块注释）
 app.include_router(tap_router.router)

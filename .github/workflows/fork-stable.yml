@@ -79,7 +79,8 @@ jobs:
         run: |
           export WB_DATA_DIR="$RUNNER_TEMP/manager-tests" WB_AUTH_DIR="$RUNNER_TEMP/auth"
           mkdir -p "$WB_DATA_DIR" "$WB_AUTH_DIR"
-          python -m unittest server.tests.test_daily_credit_quota server.tests.test_key_daily_quota \
+          python -m unittest server.tests.test_fork_runtime server.tests.test_account_disable server.tests.test_checkin_10001 \
+            server.tests.test_gateway_passthrough server.tests.test_daily_credit_quota server.tests.test_key_daily_quota \
             server.tests.test_web_i18n server.tests.test_gateway_body_limit server.tests.test_issue481_client_disconnect \
             server.tests.test_issue56_viewer_credits server.tests.test_anthropic_stream_errors server.tests.test_anthropic_messages \
             server.tests.test_token_renew server.tests.test_native_upstream server.tests.test_balance_api

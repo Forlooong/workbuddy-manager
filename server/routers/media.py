@@ -25,7 +25,8 @@ from urllib.parse import quote
 import uuid
 
 import anyio
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Depends, Request
+from ..custom import credit_hold
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .. import config, db, keysvc, upstreamsvc
@@ -34,7 +35,7 @@ from ..services import grouppool, upstreamtimeout
 from . import gateway
 
 logger = logging.getLogger('workbuddy.media')
-router = APIRouter(tags=['media'])
+router = APIRouter(dependencies=[Depends(credit_hold.lifetime, scope='request')], tags=['media'])
 
 # 媒体请求体与聊天的上限分开配置：图片 base64 / multipart 很容易超过旧部署
 # `server.max_body_mb` 或聊天环境变量设的小值，不能继承那条链路的上限。
@@ -220,6 +221,8 @@ def _validate_model_after_body(request: Request, key: dict, ip: str, model: str 
     """复用 keysvc.validate 的模型/版本判据，但不再次调用限流器。"""
     reason = keysvc.validate(key, ip, model, mapped_model=mapped)
     if not reason:
+        reason = credit_hold.reserve(request, key)
+    if not reason:
         return None
     gateway._record(key, ip, model or '', mapped or '', getattr(reason, 'status', 403),
                     0, 0, 0, request.headers.get('user-agent'), reason, False,
@@ -229,7 +232,7 @@ def _validate_model_after_body(request: Request, key: dict, ip: str, model: str 
     status = getattr(reason, 'status', 403)
     return gateway._oai_error(reason, status, getattr(reason, 'err_type', 'permission_error'),
                               getattr(reason, 'code', 'forbidden'),
-                              retry_after=60 if status == 429 else None)
+                              retry_after=getattr(reason, 'retry_after', 60) if status == 429 else None)
 
 
 def _first_int(usage: dict, names: tuple[str, ...]) -> int:

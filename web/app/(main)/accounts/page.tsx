@@ -53,6 +53,7 @@ import {
   availabilityLabelKey,
   availabilityOf,
   canCheckin,
+  isFullyPaused,
   isAccountBanned,
   isLongIdle,
   needsRelogin,
@@ -1045,6 +1046,11 @@ export default function AccountsPage() {
    *  于是同一个账号首页说「在线」、这里说「未加载」）。
    *  这里只负责「怎么画」，不再自行判断。 */
   function renderStatus(a: Account) {
+    if (isFullyPaused(a)) return (
+      <Badge variant="secondary" className="rounded-full text-amber-700 dark:text-amber-400">
+        {t('keys.runtimePaused')}
+      </Badge>
+    );
     const tier = availabilityOf(a);
     const label = t(availabilityLabelKey(tier, a));
 
@@ -1431,6 +1437,16 @@ export default function AccountsPage() {
   /** 单账号操作按钮组 */
   function renderActions(a: Account) {
     const busy = busyFile === a.file;
+    const full = isFullyPaused(a);
+    const fullControl = isAdmin && values.pool?.full_pause_supported && (
+      <Button variant="outline" size="sm" className="h-7 px-2 text-xs"
+        disabled={busy} title={t('keys.runtimePauseHint')}
+        onClick={() => run(a.file, () => accountApi.setFullPause(a.file, a.uid, !full, groupId),
+          t(full ? 'keys.runtimeResumed' : 'keys.runtimePaused'))}>
+        {t(full ? 'keys.runtimeResume' : 'keys.runtimePause')}
+      </Button>
+    );
+    if (full) return <div className="flex justify-end">{fullControl}</div>;
     // 单签不要求重新启用转发，仍检查系统禁用、会话失效与保护暂停。
     const checkinAllowed = canCheckin(a, 'single');
     // 活动任务仍是国内版专属；不能跟着签到一起对国际版放开。
@@ -1637,6 +1653,7 @@ export default function AccountsPage() {
             <FolderInput className="h-3.5 w-3.5" />
           </Button>
         )}
+        {!stopped && fullControl}
         <Button
           variant="ghost"
           size="icon"
@@ -1644,7 +1661,7 @@ export default function AccountsPage() {
             'h-7 w-7 rounded-md ' +
             (stopped ? 'text-emerald-600 hover:text-emerald-600' : 'text-amber-600 hover:text-amber-600')
           }
-          title={isAccountBanned(a) ? t('accounts.bannedHint') : stopped ? t('accounts.enableTitle') : t('accounts.disableTitle')}
+          title={isAccountBanned(a) ? t('accounts.bannedHint') : stopped ? t('accounts.enableTitle') : values.pool?.full_pause_supported ? t('keys.runtimeOnlyChat') : t('accounts.disableTitle')}
           disabled={busy || isAccountBanned(a)}
           onClick={() => run(
             a.file,

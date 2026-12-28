@@ -1,0 +1,665 @@
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index 8b0b21c..1056bb6 100644
+--- a/cmd/server/main.go
++++ b/cmd/server/main.go
+@@ -273,4 +273,8 @@ func main() {
+ 		Upstream:                 up,
+ 		APIKey:                   cfg.APIKey,
++		RuntimeSchedule: server.RuntimeSchedule{
++			Checkin: cfg.Schedule.CheckinEnabled, Keepalive: cfg.Schedule.KeepaliveEnabled,
++			Activity: cfg.Schedule.ActivityEnabled, Travel: cfg.Schedule.TravelEnabled,
++		},
+ 		Session:                  sessRouter,
+ 		StickyCount:              sessCount,
+diff --git a/internal/pool/coordination.go b/internal/pool/coordination.go
+new file mode 100644
+index 0000000..4c5fdb6
+--- /dev/null
++++ b/internal/pool/coordination.go
+@@ -0,0 +1,26 @@
++package pool
++
++// Reserved manual-stop reason. Persisted by the existing pool writer and
++// orthogonal to automatic disable, cooldown and refresh-risk state.
++const FullPause = "fork:all-tasks-paused:v1"
++
++func (p *Pool) SetFullPause(uid string, paused bool) bool {
++	p.mu.Lock()
++	defer p.mu.Unlock()
++	e := p.byUID[uid]
++	if e == nil || (e.manualDisabled && e.manualReason != FullPause) {
++		return false
++	}
++	if e.manualDisabled == paused {
++		return true
++	}
++	p.setManualDisabledLocked(e, paused, FullPause)
++	if p.stateFp != "" {
++		p.saveLocked()
++		if p.persistFails > 0 {
++			p.setManualDisabledLocked(e, !paused, FullPause)
++			return false
++		}
++	}
++	return true
++}
+diff --git a/internal/pool/coordination_test.go b/internal/pool/coordination_test.go
+new file mode 100644
+index 0000000..4fb19d0
+--- /dev/null
++++ b/internal/pool/coordination_test.go
+@@ -0,0 +1,38 @@
++package pool
++
++import (
++	"path/filepath"
++	"testing"
++	"workbuddy2api/internal/auth"
++)
++
++func TestFullPauseIndependent(t *testing.T) {
++	file := filepath.Join(t.TempDir(), "state.json")
++	p := New(file)
++	p.Add(&auth.Auth{UID: "one"})
++	if _, changed := p.SetManualDisabled("one", true, FullPause); changed {
++		t.Fatal("reserved marker accepted")
++	}
++	p.SetManualDisabled("one", true, "temporary")
++	if p.RiskPaused("one") || p.SetFullPause("one", true) {
++		t.Fatal("other stop overwritten")
++	}
++	p.SetManualDisabled("one", false, "")
++	if !p.SetFullPause("one", true) || !p.RiskPaused("one") || p.Pick("m") != nil {
++		t.Fatal("not paused")
++	}
++	if _, changed := p.SetManualDisabled("one", false, ""); changed {
++		t.Fatal("ordinary toggle cleared pause")
++	}
++	p.Close()
++	q := New(file)
++	defer q.Close()
++	q.Add(&auth.Auth{UID: "one"})
++	if !q.RiskPaused("one") {
++		t.Fatal("lost pause")
++	}
++	q.Disable("one", "disabled")
++	if !q.SetFullPause("one", false) || q.RiskPaused("one") || q.Pick("m") != nil {
++		t.Fatal("unexpected revive")
++	}
++}
+diff --git a/internal/pool/refresh_risk.go b/internal/pool/refresh_risk.go
+index fd56229..8d0decf 100644
+--- a/internal/pool/refresh_risk.go
++++ b/internal/pool/refresh_risk.go
+@@ -48,5 +48,5 @@ func (p *Pool) RiskPaused(uid string) bool {
+ 	defer p.mu.RUnlock()
+ 	e := p.byUID[uid]
+-	return e != nil && e.refreshRiskActive(time.Now())
++	return e != nil && (e.refreshRiskActive(time.Now()) || (e.manualDisabled && e.manualReason == FullPause))
+ }
+ 
+diff --git a/internal/pool/state.go b/internal/pool/state.go
+index f5f1d9d..3ce0ef1 100644
+--- a/internal/pool/state.go
++++ b/internal/pool/state.go
+@@ -106,4 +106,7 @@ func (p *Pool) SetManualDisabled(uid string, disabled bool, reason string) (foun
+ 		return false, false
+ 	}
++	if reason == FullPause || (e.manualDisabled && e.manualReason == FullPause) {
++		return true, false // Only an explicit full resume may lift a full pause.
++	}
+ 	if e.manualDisabled == disabled && (!disabled || e.manualReason == reason) {
+ 		return true, false
+diff --git a/internal/scheduler/activity_disabled_test.go b/internal/scheduler/activity_disabled_test.go
+new file mode 100644
+index 0000000..65508b3
+--- /dev/null
++++ b/internal/scheduler/activity_disabled_test.go
+@@ -0,0 +1,50 @@
++package scheduler
++
++import (
++	"net/http"
++	"sync/atomic"
++	"testing"
++	"time"
++	"workbuddy2api/internal/upstream"
++)
++
++func TestTaskPauseAtDispatch(t *testing.T) {
++	var calls atomic.Int32
++	s := taskFixture(t, func(w http.ResponseWriter, r *http.Request) {
++		calls.Add(1)
++		w.Write([]byte("{\"code\":0,\"data\":{}}"))
++	})
++	c := s.cfg.Upstream
++	c.RefreshPaused = s.cfg.Pool.RiskPaused
++	a := s.cfg.Pool.AuthByUID("u1")
++	if err := c.DailyCheckin(a); err != nil {
++		t.Fatal(err)
++	}
++	if !s.cfg.Pool.SetFullPause("u1", true) {
++		t.Fatal("pause failed")
++	}
++	if _, err := c.UserResource(a); err == nil {
++		t.Fatal("balance query while paused")
++	}
++	var rate atomic.Int32
++	c.OnRefreshRateLimit = func(_ string, _ time.Duration) { rate.Add(1) }
++	if err := c.RefreshToken(a); err == nil || rate.Load() != 0 {
++		t.Fatal("local pause treated as remote throttle")
++	}
++	c.Tasks = upstream.NewTaskGuard("")
++	if err := c.DailyCheckin(a); err == nil || calls.Load() != 1 {
++		t.Fatal("checkin while paused")
++	}
++}
++
++func TestActivityOffNoRewards(t *testing.T) {
++	var calls atomic.Int32
++	s := taskFixture(t, func(w http.ResponseWriter, r *http.Request) { calls.Add(1); w.WriteHeader(404) })
++	s.cfg.ActivityDisabled = true
++	s.cfg.ActivityReportCount = 1
++	s.RunActivityNow()
++	s.claimGrowthRewards(s.cfg.Pool.AuthByUID("u1"))
++	if calls.Load() != 0 {
++		t.Fatal("disabled activity or reward contacted upstream")
++	}
++}
+diff --git a/internal/scheduler/scheduler.go b/internal/scheduler/scheduler.go
+index ea064fb..29922cf 100644
+--- a/internal/scheduler/scheduler.go
++++ b/internal/scheduler/scheduler.go
+@@ -568,5 +568,5 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 		guard := s.cfg.Upstream.Tasks
+ 		done, pending := guard.CheckedIn(st.UID)
+-		if guard.Paused(st.UID) {
++		if s.cfg.Pool.RiskPaused(st.UID) || guard.Paused(st.UID) {
+ 			oc.Status, oc.Detail = CheckinSkipped, "background task paused"
+ 			skipN++
+@@ -704,4 +704,7 @@ func (s *Scheduler) RunActivityNow() {
+ // runActivity 活跃上报遍历，随 ctx 取消立即退出。
+ func (s *Scheduler) runActivity(ctx context.Context) {
++	if s.cfg.ActivityDisabled {
++		return
++	}
+ 	count := s.cfg.ActivityReportCount
+ 	first := true
+@@ -796,4 +799,7 @@ func (s *Scheduler) checkActivityStreak(a *auth.Auth) bool {
+ // 日志每号一行可 grep：`activity %s: redeem tier=%s ...` / `activity %s: lottery ...`。
+ func (s *Scheduler) claimGrowthRewards(a *auth.Auth) {
++	if s.cfg.ActivityDisabled {
++		return
++	}
+ 	if a == nil || a.AccessTokenValue() == "" {
+ 		return
+@@ -1066,4 +1072,8 @@ func (s *Scheduler) runKeepalive(ctx context.Context) {
+ 			return
+ 		}
++		if s.cfg.Pool.RiskPaused(st.UID) {
++			skipped++
++			continue
++		}
+ 		first = false
+ 		checked++
+diff --git a/internal/server/admin.go b/internal/server/admin.go
+index 7695303..c5ab636 100644
+--- a/internal/server/admin.go
++++ b/internal/server/admin.go
+@@ -15,4 +15,6 @@ import (
+ 	"net/http"
+ 	"strings"
++
++	"workbuddy2api/internal/pool"
+ )
+ 
+@@ -73,4 +75,12 @@ func (h *Handler) adminAccountDisable(w http.ResponseWriter, r *http.Request) {
+ 		reason = "manual"
+ 	}
++	if reason == pool.FullPause {
++		writeOpenAIError(w, http.StatusBadRequest, "invalid_request", "reserved pause mode")
++		return
++	}
++	if stopped, reason, _ := h.cfg.Pool.ManualDisabledState(uid); stopped && reason == pool.FullPause {
++		writeOpenAIError(w, http.StatusConflict, "state_conflict", "explicit resume required")
++		return
++	}
+ 	found, changed := h.cfg.Pool.SetManualDisabled(uid, true, reason)
+ 	if !found {
+@@ -92,4 +102,8 @@ func (h *Handler) adminAccountEnable(w http.ResponseWriter, r *http.Request) {
+ 		return
+ 	}
++	if stopped, reason, _ := h.cfg.Pool.ManualDisabledState(uid); stopped && reason == pool.FullPause {
++		writeOpenAIError(w, http.StatusConflict, "state_conflict", "explicit resume required")
++		return
++	}
+ 	found, changed := h.cfg.Pool.SetManualDisabled(uid, false, "")
+ 	if !found {
+diff --git a/internal/server/coordination.go b/internal/server/coordination.go
+new file mode 100644
+index 0000000..0f3e6e8
+--- /dev/null
++++ b/internal/server/coordination.go
+@@ -0,0 +1,95 @@
++package server
++
++import (
++	"encoding/json"
++	"io"
++	"net/http"
++	"strings"
++	"workbuddy2api/internal/pool"
++)
++
++type RuntimeSchedule struct {
++	Checkin   bool `json:"checkin"`
++	Keepalive bool `json:"keepalive"`
++	Travel    bool `json:"travel"`
++	Activity  bool `json:"activity"`
++}
++
++// Set when compiling from a verified release. Do not infer the running source
++// from a .version file belonging to a different process.
++var forkSource string
++
++func (h *Handler) runtimeStatus() map[string]any {
++	status := map[string]any{"full_pause": true, "gateway401": 1, "tasks429": 0, "schedule": h.cfg.RuntimeSchedule, "source": forkSource}
++	if h.cfg.Upstream != nil && h.cfg.Upstream.Tasks != nil {
++		wait, cooled, active := h.cfg.Upstream.Tasks.Summary()
++		status["tasks429"] = 2
++		status["wait"] = wait
++		status["cooled"] = cooled
++		status["active"] = active
++		status["coordination"] = h.cfg.AdminEnabled && h.cfg.APIKey != ""
++	}
++	return status
++}
++
++// Same trust boundary as the built-in admin API. The Manager may query a
++// newly authorized account before it is loaded, so the UID is not a pool key.
++func (h *Handler) coordinateTask(w http.ResponseWriter, r *http.Request) {
++	if h.cfg.Upstream == nil || h.cfg.Upstream.Tasks == nil {
++		http.NotFound(w, r)
++		return
++	}
++	var msg struct {
++		UID    string `json:"uid"`
++		Op     string `json:"op"`
++		Lease  uint64 `json:"lease,string"`
++		Result string `json:"result"`
++		Wait   int64  `json:"wait"`
++	}
++	bad := func() { writeOpenAIError(w, 400, "invalid_request", "invalid task request") }
++	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024))
++	dec.DisallowUnknownFields()
++	if dec.Decode(&msg) != nil || dec.Decode(new(any)) != io.EOF || len(msg.UID) > 160 || strings.TrimSpace(msg.UID) == "" || msg.UID != strings.TrimSpace(msg.UID) {
++		bad()
++		return
++	}
++	guard := h.cfg.Upstream.Tasks
++	w.Header().Set("Cache-Control", "no-store")
++	switch msg.Op {
++	case "pause_all", "resume_all":
++		if msg.Lease != 0 || msg.Result != "" || msg.Wait != 0 {
++			bad()
++			return
++		}
++		paused := msg.Op == "pause_all"
++		if !h.cfg.Pool.SetFullPause(msg.UID, paused) {
++			writeOpenAIError(w, 409, "state_conflict", "account unavailable or another pause is active")
++			return
++		}
++		writeJSON(w, 200, map[string]bool{"ok": true, "paused": paused})
++		return
++	case "balance", "checkin":
++		if msg.Lease != 0 || msg.Result != "" || msg.Wait != 0 {
++			bad()
++			return
++		}
++		if stopped, reason, _ := h.cfg.Pool.ManualDisabledState(msg.UID); stopped && reason == pool.FullPause {
++			writeJSON(w, 200, map[string]bool{"paused": true})
++			return
++		}
++		writeJSON(w, 200, guard.Acquire(msg.UID, msg.Op == "checkin"))
++	case "finish":
++		if msg.Lease == 0 || (msg.Result != "success" && msg.Result != "failed" && msg.Result != "limited") ||
++			(msg.Result == "limited" && (msg.Wait <= 0 || msg.Wait > 9223372036)) || (msg.Result != "limited" && msg.Wait != 0) {
++			bad()
++			return
++		}
++		if !guard.Finish(msg.UID, msg.Lease, msg.Result == "success", msg.Wait) {
++			writeOpenAIError(w, 409, "stale_lease", "expired or completed task")
++			return
++		}
++		writeJSON(w, 200, map[string]bool{"ok": true})
++	default:
++		bad()
++	}
++}
+diff --git a/internal/server/coordination_test.go b/internal/server/coordination_test.go
+new file mode 100644
+index 0000000..923324b
+--- /dev/null
++++ b/internal/server/coordination_test.go
+@@ -0,0 +1,73 @@
++package server
++
++import (
++	"encoding/json"
++	"fmt"
++	"net/http/httptest"
++	"strings"
++	"testing"
++	"workbuddy2api/internal/upstream"
++)
++
++func TestTaskCoordination(t *testing.T) {
++	p := testPoolWith()
++	defer p.Close()
++	up := &upstream.Client{Tasks: upstream.NewTaskGuard("")}
++	cfg := Config{Pool: p, Upstream: up, APIKey: "test", RuntimeSchedule: RuntimeSchedule{Checkin: true, Keepalive: true}}
++	h := NewHandler(cfg)
++	call := func(body string, auth bool, status int) map[string]any {
++		r := httptest.NewRequest("POST", "/admin/task-coordination", strings.NewReader(body))
++		if auth {
++			r.Header.Set("Authorization", "Bearer test")
++		}
++		w := httptest.NewRecorder()
++		h.ServeHTTP(w, r)
++		if w.Code != status || strings.Contains(w.Body.String(), "sensitive") {
++			t.Fatalf("unexpected status or echo %d", w.Code)
++		}
++		var result map[string]any
++		if status == 200 && json.Unmarshal(w.Body.Bytes(), &result) != nil {
++			t.Fatal("invalid reply")
++		}
++		return result
++	}
++	const begin = `{"op":"checkin","uid":"sensitive"}`
++	call(begin, true, 404)
++	cfg.AdminEnabled = true
++	h = NewHandler(cfg)
++	call(begin, false, 401)
++	call(begin+"{}", true, 400)
++	call(`{"op":"balance","uid":"x","wait":-1}`, true, 400)
++	permit := call(begin, true, 200)
++	if call(begin, true, 200)["wait"].(float64) <= 0 {
++		t.Fatal("concurrent permit")
++	}
++	if up.Tasks.Acquire("sensitive", false).Token != 0 {
++		t.Fatal("scheduled work overlapped manager")
++	}
++	finish := fmt.Sprintf(`{"op":"finish","uid":"sensitive","lease":"%v","result":"success"}`, permit["lease"])
++	call(finish, true, 200)
++	call(finish, true, 409)
++	if call(begin, true, 200)["done"] != true {
++		t.Fatal("duplicate check-in")
++	}
++	lease := call(`{"op":"balance","uid":"sensitive"}`, true, 200)["lease"]
++	call(fmt.Sprintf(`{"op":"finish","uid":"sensitive","lease":"%v","result":"limited","wait":999}`, lease), true, 200)
++	if !up.Tasks.Paused("sensitive") || call(begin, true, 200)["wait"].(float64) < 997 {
++		t.Fatal("missing cooldown")
++	}
++	next := up.Tasks.Acquire("other", true)
++	if next.Token == 0 || !up.Tasks.Finish("other", next.Token, false, 5) {
++		t.Fatal("second limited account")
++	}
++	if call(`{"op":"balance","uid":"third"}`, true, 200)["wait"].(float64) < 1798 {
++		t.Fatal("cluster")
++	}
++	r := httptest.NewRequest("GET", "/status", nil)
++	r.Header.Set("Authorization", "Bearer test")
++	w := httptest.NewRecorder()
++	h.ServeHTTP(w, r)
++	if w.Code != 200 || !strings.Contains(w.Body.String(), `"coordination":true`) || strings.Contains(w.Body.String(), "sensitive") {
++		t.Fatal("runtime status")
++	}
++}
+diff --git a/internal/server/handler.go b/internal/server/handler.go
+index 9a211f2..2de8c85 100644
+--- a/internal/server/handler.go
++++ b/internal/server/handler.go
+@@ -72,4 +72,5 @@ type Config struct {
+ 	// 关闭时 /admin/* 一律 404（而非 403——不向外暴露"这里存在管理面"）。
+ 	AdminEnabled bool
++	RuntimeSchedule RuntimeSchedule
+ }
+ 
+@@ -222,4 +223,7 @@ func NewHandler(cfg Config) *Handler {
+ 	// 暴露管理面存在。
+ 	if cfg.AdminEnabled {
++		if cfg.APIKey != "" {
++			h.mux.HandleFunc("POST /admin/task-coordination", h.withAuth(h.coordinateTask))
++		}
+ 		h.mux.HandleFunc("POST /admin/accounts/{uid}/disable", h.withAuth(h.adminAccountDisable))
+ 		h.mux.HandleFunc("POST /admin/accounts/{uid}/enable", h.withAuth(h.adminAccountEnable))
+@@ -298,4 +302,5 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
+ 		"accounts":       h.cfg.Pool.List(),
+ 		"gateway401_pause_seconds": retrySeconds(h.cfg.Pool.Gateway401Wait()),
++		"fork_runtime": h.runtimeStatus(),
+ 		"total":          total,
+ 		"healthy":        healthy,
+diff --git a/internal/upstream/client.go b/internal/upstream/client.go
+index e4b9989..d777776 100644
+--- a/internal/upstream/client.go
++++ b/internal/upstream/client.go
+@@ -1137,7 +1137,16 @@ func (c *Client) doJSON(a *auth.Auth, req *http.Request) (json.RawMessage, error
+ }
+ 
+-func (c *Client) sendJSON(a *auth.Auth, req *http.Request, guard *TaskGuard) (json.RawMessage, error) {
+-	if guard.Paused(a.UID) {
+-		return nil, errors.New("background task paused")
++func (c *Client) sendJSON(a *auth.Auth, req *http.Request, guard *TaskGuard) (data json.RawMessage, resultErr error) {
++	if guard != nil {
++		lease := guard.Acquire(a.UID, strings.HasSuffix(req.URL.Path, "/daily-checkin"))
++		if lease.Done {
++			return nil, &Error{Kind: ErrClient, Status: 200, Msg: "already checked in"}
++		}
++		if lease.Token == 0 {
++			return nil, errors.New("background task paused")
++		}
++		defer func() {
++			guard.Finish(a.UID, lease.Token, resultErr == nil || IsAlreadyCheckin(resultErr), 0)
++		}()
+ 	}
+ 	client, cerr := c.clientFor(a, false)
+@@ -1145,4 +1154,11 @@ func (c *Client) sendJSON(a *auth.Auth, req *http.Request, guard *TaskGuard) (js
+ 		return nil, cerr
+ 	}
++	// A pause may have started while queued, between retries, or after check-in.
++	if c.RefreshPaused != nil && c.RefreshPaused(a.UID) {
++		return nil, &Error{Kind: ErrSoftRate, Msg: "background task paused"}
++	}
++	if guard != nil && guard.Paused(a.UID) {
++		return nil, errors.New("background task paused")
++	}
+ 	resp, err := client.Do(req)
+ 	if err != nil {
+diff --git a/internal/upstream/coordination.go b/internal/upstream/coordination.go
+new file mode 100644
+index 0000000..7bea9e8
+--- /dev/null
++++ b/internal/upstream/coordination.go
+@@ -0,0 +1,109 @@
++package upstream
++
++import (
++	"net/http"
++	"strconv"
++	"time"
++)
++
++// Leases are short and process-local. Only rate limits and confirmed check-ins
++// survive restarts, with a single writer for the existing task state.
++type taskLease struct {
++	token     uint64
++	until     int64
++	checkin   bool
++	finishing bool
++}
++
++type TaskPermit struct {
++	Token uint64 `json:"lease,string,omitempty"`
++	Wait  int64  `json:"wait"`
++	Done  bool   `json:"done"`
++}
++
++func (g *TaskGuard) Summary() (int64, int, int) {
++	if g == nil {
++		return 0, 0, 0
++	}
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	now := g.now().Unix()
++	cooled, active := 0, 0
++	for _, e := range g.state.Entries {
++		if e.Until > now {
++			cooled++
++		}
++	}
++	for _, l := range g.leases {
++		if l.until > now {
++			active++
++		}
++	}
++	return max(0, g.state.Until-now), cooled, active
++}
++
++func (g *TaskGuard) Acquire(uid string, checkin bool) TaskPermit {
++	g.mu.Lock()
++	defer g.mu.Unlock()
++	now := g.now()
++	key := taskKey(uid)
++	e := g.state.Entries[key]
++	if wait := max(e.Until, g.state.Until) - now.Unix(); wait > 0 {
++		return TaskPermit{Wait: wait}
++	}
++	if checkin && e.Day == taskDay(now) {
++		return TaskPermit{Done: true}
++	}
++	if g.leases == nil {
++		g.leases = make(map[string]taskLease)
++		g.serial = uint64(now.UnixNano())
++	}
++	for k, v := range g.leases {
++		if !v.finishing && v.until <= now.Unix() {
++			delete(g.leases, k)
++		}
++	}
++	if _, busy := g.leases[key]; busy || len(g.leases) >= 1024 {
++		return TaskPermit{Wait: 3}
++	}
++	g.serial++
++	g.leases[key] = taskLease{g.serial, now.Add(3 * time.Minute).Unix(), checkin, false}
++	return TaskPermit{Token: g.serial}
++}
++
++// Complete a permit once. Reject stale callbacks, including those from before
++// a restart. Publish a 429 or check-in result before releasing the lease.
++func (g *TaskGuard) Finish(uid string, token uint64, success bool, retry int64) bool {
++	key := taskKey(uid)
++	g.mu.Lock()
++	l, ok := g.leases[key]
++	if !ok || token == 0 || l.token != token || l.finishing {
++		g.mu.Unlock()
++		return false
++	}
++	if l.until <= g.now().Unix() && retry == 0 {
++		delete(g.leases, key)
++		g.mu.Unlock()
++		return false
++	}
++	l.finishing = true
++	g.leases[key] = l
++	g.mu.Unlock()
++	if retry > 0 {
++		path := "/get-user-resource"
++		if l.checkin {
++			path = "/daily-checkin"
++		}
++		h := make(http.Header)
++		h.Set("Retry-After", strconv.FormatInt(retry, 10))
++		g.reject(uid, path, h, nil)
++	} else if success && l.checkin {
++		g.MarkCheckin(uid, true)
++	}
++	g.mu.Lock()
++	if g.leases[key].token == token {
++		delete(g.leases, key)
++	}
++	g.mu.Unlock()
++	return true
++}
+diff --git a/internal/upstream/coordination_test.go b/internal/upstream/coordination_test.go
+new file mode 100644
+index 0000000..bd1b2af
+--- /dev/null
++++ b/internal/upstream/coordination_test.go
+@@ -0,0 +1,48 @@
++package upstream
++
++import (
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++func TestTaskLeaseExpiry(t *testing.T) {
++	state := filepath.Join(t.TempDir(), "state")
++	g := NewTaskGuard(state)
++	now := time.Now()
++	g.now = func() time.Time { return now }
++	stale := g.Acquire("u", true)
++	now = now.Add(3 * time.Minute)
++	if g.Finish("u", stale.Token, true, 0) {
++		t.Fatal("expired report")
++	}
++	if signed, _ := g.CheckedIn("u"); signed {
++		t.Fatal("expired success recorded")
++	}
++	expired := g.Acquire("late", true)
++	now = now.Add(3 * time.Minute)
++	if !g.Finish("late", expired.Token, false, 901) || !g.Paused("late") {
++		t.Fatal("late rate limit discarded")
++	}
++	now = now.Add(902 * time.Second)
++	first := g.Acquire("u", false)
++	if first.Token == 0 || g.Acquire("u", true).Token != 0 {
++		t.Fatal("not exclusive")
++	}
++	now = now.Add(4 * time.Minute)
++	second := g.Acquire("u", false)
++	if second.Token == 0 || second.Token == first.Token || g.Finish("u", first.Token, true, 90) {
++		t.Fatal("stale")
++	}
++	if !g.Finish("u", second.Token, false, 701) {
++		t.Fatal("release failed")
++	}
++	if !NewTaskGuard(state).Paused("u") {
++		t.Fatal("not persisted")
++	}
++	now = now.Add(705 * time.Second)
++	last := g.Acquire("u", true)
++	if last.Token == 0 || !g.Finish("u", last.Token, false, 0) || g.Paused("u") {
++		t.Fatal("not recovered")
++	}
++}
+diff --git a/internal/upstream/taskguard.go b/internal/upstream/taskguard.go
+index ea59dfd..9e00367 100644
+--- a/internal/upstream/taskguard.go
++++ b/internal/upstream/taskguard.go
+@@ -22,4 +22,6 @@ type TaskGuard struct {
+ 	now   func() time.Time
+ 	state taskState
++	leases map[string]taskLease
++	serial uint64
+ }
+ 
+@@ -132,4 +134,7 @@ func (g *TaskGuard) MarkCheckin(uid string, pending bool) {
+ 	k := taskKey(uid)
+ 	e := g.state.Entries[k]
++	if pending && e.Day == taskDay(now) && e.BalancePending {
++		return
++	}
+ 	if pending {
+ 		e.Day = taskDay(now)

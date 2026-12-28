@@ -235,7 +235,12 @@ export function availabilityGroupLabelKey(group: AvailabilityGroup): string {
 }
 
 /** #581 单次签到与批量签到分开。停用转发或关闭自动任务不妨碍手动单签。 */
+export function isFullyPaused(a: Account): boolean {
+  return a.manual_disabled === true && a.manual_reason === 'fork:all-tasks-paused:v1';
+}
+
 export function canCheckin(a: Account, mode: 'single' | 'batch'): boolean {
+  if (isFullyPaused(a)) return false;
   if (a.checkin_supported === false || a.disabled || a.needs_relogin || a.is_expired) return false;
   if (mode === 'single' && !String(a.uid ?? '').trim()) return false;
   if (a.refresh_risk?.needs_review || (a.refresh_risk?.until ?? 0) * 1000 > Date.now()) return false;

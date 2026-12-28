@@ -11,6 +11,7 @@ import weakref
 
 from .. import config, db, upstreamsvc
 from . import accountcache, wb2api
+from ..custom import task_gate
 
 _task: asyncio.Task | None = None
 MIN_WAIT, MAX_WAIT = 300, 21600
@@ -164,6 +165,9 @@ async def paused_targets(directory: Path | str | None) -> set[str]:
     if status.get('connected'):
         for account in status.get('accounts') or []:
             uid = str(account.get('uid') or '')
+            if task_gate.full_pause(account):
+                protected.add(uid)
+                continue
             observe_pause(scope, account)
             if is_risk_pause(account):
                 protected.add(uid)
@@ -176,7 +180,7 @@ async def paused_targets(directory: Path | str | None) -> set[str]:
 
 
 async def paused(uid: str, directory: Path | str | None) -> bool:
-    return uid in await paused_targets(directory)
+    return task_gate.paused(directory, uid) or uid in await paused_targets(directory)
 
 
 def paused_cached(uid: str, directory: Path | str | None) -> bool:
@@ -186,6 +190,8 @@ def paused_cached(uid: str, directory: Path | str | None) -> bool:
     """
     if not uid:
         return False
+    if task_gate.paused(directory, uid):
+        return True
     initialize()
     scope = scope_of(directory)
     row = db.query_one(

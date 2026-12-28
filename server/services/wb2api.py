@@ -19,6 +19,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from .. import config
+from ..custom import task_gate
 from .filelock import file_lock, upstream_config_lock
 from . import realm as _realm
 from .errtext import err_text
@@ -739,6 +740,8 @@ async def _admin_account_call(uid: str, action: str, *, reason: str = '',
         if _admin_route_missing(resp):
             return False, '上游未启用管理接口（admin.enabled=false 或版本较旧）', 'no_route', {}
         return False, '该账号不在上游账号池里', 'not_found', {}
+    if resp.status_code == 409 and action in ('enable', 'disable'):
+        return False, '账号状态冲突，请刷新后重试', 'state_conflict', {}
     if resp.status_code >= 400:
         # 队列遇到超时或网关故障须保留写入意图，明确拒绝时才可安全撤销。
         rejected = report_rejection and resp.status_code in (400, 401, 403, 405, 422, 429)
@@ -1063,6 +1066,8 @@ def set_account_cooling_state(
         accounts = state['accounts'] = {}
 
     # 保留一份最近一次强制设置前的快照，便于人工回退。
+    if task_gate.full_pause(accounts.get(uid) or {}):
+        raise ValueError('请先解除完全暂停')
     backup = path.with_name(path.name + '.force-cooling.bak')
     shutil.copy2(path, backup)
 

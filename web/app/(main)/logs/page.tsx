@@ -3,6 +3,7 @@
 import {useCallback, useRef, useState} from 'react';
 import {ScrollText, RotateCcw, Trash2, ChevronLeft, ChevronRight, TriangleAlert} from 'lucide-react';
 import {useHeartbeat} from '@/lib/use-heartbeat';
+import {RuntimeSummary} from '@/custom/components/RuntimeSummary';
 import {requestLogHint} from '@/lib/request-log-hint';
 import {notify} from '@/lib/toast';
 import {keyApi, logApi, accountApi} from '@/lib/api';
@@ -510,6 +511,7 @@ export default function LogsPage() {
   return (
     <div className="flex flex-col gap-4 md:gap-6" aria-busy={isRefreshing}>
       {header}
+      {isAdmin && <RuntimeSummary />}
 
       {/* 部分失败：已经显示出来的日志仍然是对的，只是可能不是最新的。
           用一条常驻提示说明，**不把表格顶掉**；下一次刷新成功后自动消失。 */}
@@ -683,7 +685,13 @@ export default function LogsPage() {
                   )}
                 </TableCell>
                 <TableCell>
-                  {l.status >= 200 && l.status < 300 ? (
+                  {l.stream_outcome || (l.stream && l.error === 'client disconnected') ? (
+                    <Badge variant="secondary" className={l.stream_outcome === 'complete'
+                      ? 'rounded-full text-emerald-600 dark:text-emerald-400'
+                      : 'rounded-full bg-amber-500/10 text-amber-700 dark:text-amber-400'}>
+                      {l.status} · {t(`keys.outcome_${l.stream_outcome || 'cancelled'}`)}
+                    </Badge>
+                  ) : l.status >= 200 && l.status < 300 ? (
                     <Badge variant="secondary" className="rounded-full text-emerald-600 dark:text-emerald-400">{l.status}</Badge>
                   ) : l.status >= 400 && l.status < 500 ? (
                     <Badge variant="secondary" className="rounded-full bg-amber-500/12 text-amber-600 dark:text-amber-400">
