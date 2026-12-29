@@ -305,13 +305,8 @@ def _store_bills(snap: dict, uid: str, rows: list[dict]) -> None:
 
 def record_balance(uid: str, nickname: str, credits: int | float | None,
                    expiries: list[dict] | None = None, *, scope: str | None = None,
-<<<<<<< HEAD
-                   owner: str | None = None, credential: bytes = b'') -> int | None:
-||||||| 12e443c
-                   owner: str | None = None) -> int | None:
-=======
-                   owner: str | None = None, ledger: str | None = None) -> int | None:
->>>>>>> 1b4d8a66318a3513dc30d80ab86d77deff5e16e9
+                   owner: str | None = None, credential: bytes = b'',
+                   ledger: str | None = None) -> int | None:
     """记录一次余额；写一条积分获取流水并返回本次入账额度。
 
     收入判据（issue #393）优先用**积分包出现**而不是余额净增：签到发 100、同一天
@@ -1044,14 +1039,8 @@ async def _query_credits(
                 _cache[uid] = entries
                 if record:
                     try:
-<<<<<<< HEAD
-                        record_balance(uid, nickname, credits, expiries, scope=scope, owner=owner, credential=credential)
-||||||| 12e443c
-                        record_balance(uid, nickname, credits, expiries, scope=scope, owner=owner)
-=======
                         record_balance(uid, nickname, credits, expiries, scope=scope, owner=owner,
-                                       ledger=ledger_scope(auth, directory))
->>>>>>> 1b4d8a66318a3513dc30d80ab86d77deff5e16e9
+                                       credential=credential, ledger=ledger_scope(auth, directory))
                     except Exception:  # noqa: BLE001
                         pass
         return ok, credits, message, False, None, expiries
@@ -1100,9 +1089,18 @@ def invalidate(uid: str | None = None, *, auth_dir: str | Path | None = None) ->
         dirty = False
         for name in ([uid] if uid else snap):
             row = snap.get(name)
-            if isinstance(row, dict) and (owner is None or row.get('session_scope') == owner):
-                if row.pop('credential', None) is not None:
-                    dirty = True
+            if not isinstance(row, dict):
+                continue
+            # All per-bill snapshots must lose cached credentials for the invalidated account.
+            bills = _snapshot_bills(row)
+            changed = False
+            for bill in bills:
+                if owner is None or bill.get('session_scope') == owner:
+                    if bill.pop('credential', None) is not None:
+                        changed = True
+            if changed:
+                _store_bills(snap, name, bills)
+                dirty = True
         if dirty:
             _save_snapshot(snap)
         if uid and owner is not None:
