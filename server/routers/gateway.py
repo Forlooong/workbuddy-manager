@@ -24,7 +24,7 @@ from .. import config, db, iputil, keysvc, logsafe, upstreamsvc
 from ..services import upstreamerrors
 from ..services.streamdecode import decoder as _sse_decoder
 from ..services import grouppool, imagebudget, modelcatalog, modelmap, modelpromotions, spendguard, tap as tap_svc, tencent, upstreamtimeout
-from ..custom import daily_credit, large_payload
+from ..custom import daily_credit, large_payload, video_catalog
 from ..config import _env_int
 from ..routers.security import get_config as get_security_config
 
@@ -1338,6 +1338,11 @@ async def list_models(request: Request):
     if upstream_err:
         return upstream_err
     started = time.time()
+    video_view = video_catalog.requested(request)
+    if video_view and not video_catalog.supported(upstream):
+        _record(key, ip, '', '', 403, 0, 0, 0, request.headers.get('user-agent'),
+                'video_catalog_unsupported', False, account_expected=False)
+        return _oai_error('该分组没有可用的视频目录', 403, 'permission_error', 'video_catalog_unsupported')
     local_pool = upstreamsvc.uses_local_group_pool(upstream)
     try:
         async with grouppool.upstream_client(upstream, 30, connect=3) as client:
@@ -1359,7 +1364,18 @@ async def list_models(request: Request):
             return failure.openai_response()
         if not 200 <= resp.status_code < 300:
             raise ValueError('模型目录返回非预期的重定向')
+        if video_view and (not isinstance(data, dict) or not isinstance(data.get('data'), list)
+                           or not any(isinstance(m, dict) and m.get('id') for m in data['data'])):
+            _record(key, ip, '', '', 503, 0, 0, 0, request.headers.get('user-agent'),
+                    'video_catalog_unavailable', False, account_expected=False)
+            return _oai_error('暂时无法读取视频目录', 503, 'api_error', 'video_catalog_unavailable')
         payload = _scope_models(data, key, local_catalog=local_pool)
+        if video_view:
+            payload = await video_catalog.project(_bare_cn_model_ids(payload), key)
+            elapsed = int((time.time() - started) * 1000)
+            _record(key, ip, '', '', 200, 0, 0, elapsed, request.headers.get('user-agent'),
+                    None, False, account_expected=False)
+            return JSONResponse(payload, headers={'Cache-Control': 'private, no-store'})
         # 目录收缩（issue #239）：上游模型表可能仍列着腾讯已经下架的 id，
         # 客户端选中后才 503。模型中心直连腾讯的目录是当前可用的权威清单，
         # 取得到且来源是腾讯时按它裁一次；取不到就原样透传。

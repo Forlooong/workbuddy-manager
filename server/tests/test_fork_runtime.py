@@ -44,6 +44,157 @@ class Fixture(unittest.TestCase):
         return keysvc.daily_credit_used(self.key['id'])
 
 
+class VideoCatalog(Fixture):
+    view = '/v1/models?view=video_capabilities'
+
+    def setUp(self):
+        super().setUp()
+        from server.tests.test_video_capability import FULL
+        self.cap = dict(FULL, complete=True, internal='private-value')
+        self.data = [
+            {'id': 'cn:demo-video', 'video_generation': True, 'name': 'private-title'},
+            {'id': 'cn:demo-chat', 'video_generation': False},
+            {'id': 'cn:demo-other', 'video_generation': True},
+            {'id': 'global:demo-video', 'video_generation': True},
+        ]
+        self.catalog = {
+            'source': 'tencent', 'via': 'private-account', 'errors': ['private-message'],
+            'cached': True, 'cache_age': 12, 'partial': False,
+            'models': [
+                {'id': 'demo-video', 'generation_kind': 'video', 'video_capability': self.cap,
+                 'is_default_video': True, 'sensitive': 'private-note'},
+                {'id': 'demo-other', 'generation_kind': 'video', 'video_capability': self.cap},
+                {'id': 'demo-chat', 'generation_kind': ''},
+                {'id': 'not-in-list', 'generation_kind': 'video', 'video_capability': self.cap},
+            ]
+        }
+        self.models = self.enterContext(mock.patch.object(
+            gateway.modelcatalog, 'catalog', return_value=self.catalog))
+        self.upstream = {'is_default': True, 'base_url': 'https://example.invalid'}
+        self.enterContext(mock.patch.object(gateway, '_upstream_for', return_value=(self.upstream, None)))
+        self.enterContext(mock.patch.object(gateway, '_upstream_headers', return_value={}))
+        self.calls = []
+
+        def fetch(req):
+            self.calls.append((req.method, req.url.path))
+            return httpx.Response(200, json={'object': 'list', 'data': self.data})
+
+        self.enterContext(mock.patch.object(
+            gateway.grouppool, 'upstream_client',
+            side_effect=lambda *a, **kw: httpx.AsyncClient(transport=httpx.MockTransport(fetch))))
+        self.headers = self.headers_for(['demo-video'])
+
+    def headers_for(self, models):
+        k = keysvc.create_key('video test', models=models, realm='cn')
+        return {'Authorization': 'Bearer ' + k['key']}
+
+    def test_scoped_read_only_view_no_private_metadata_or_chat_changes(self):
+        self.assertEqual(self.client.get(self.view).status_code, 401)
+        self.models.assert_not_awaited()
+        self.assertEqual(self.calls, [])
+        res = self.client.get(self.view, headers=self.headers)
+        self.assertEqual(res.status_code, 200)
+        doc = res.json()
+        self.assertEqual(doc['video_catalog'], 1)
+        self.assertEqual(doc['cache_age'], 12)
+        self.assertTrue(doc['cached'])
+        self.assertFalse(doc['partial'])
+        self.assertEqual([m['id'] for m in doc['data']], ['demo-video'])
+        self.assertEqual(doc['data'][0]['video_capability']['maxReferenceImages'], self.cap['maxReferenceImages'])
+        self.assertTrue(doc['data'][0]['is_default_video'])
+        self.assertNotIn('private', res.text)
+        self.models.assert_awaited_once_with('cn', force=False)
+        self.assertEqual(self.calls, [('GET', '/v1/models')])
+        self.assertEqual(self.pending(), 0)
+        self.assertEqual(self.used(), 0)
+        for extra in ({}, {'anthropic-version': '2023-06-01'}):
+            normal = self.client.get('/v1/models', headers={**self.headers, **extra})
+            self.assertEqual(normal.status_code, 200)
+            self.assertNotIn('video_catalog', normal.text)
+            self.assertNotIn('video_capability', normal.text)
+
+    def test_scoped_empty_and_retired_models_are_meaningful(self):
+        r = self.client.get(self.view, headers=self.headers_for(['demo-chat']))
+        self.assertEqual(r.json()['data'], [])
+        self.assertFalse(r.json()['partial'])
+        self.models.assert_not_awaited()
+        self.catalog['models'] = self.catalog['models'][1:]
+        r = self.client.get(self.view, headers=self.headers)
+        self.assertEqual(r.json()['data'], [])
+        self.assertFalse(r.json()['partial'])
+        self.data.clear()
+        self.assertEqual(self.client.get(self.view, headers=self.headers).status_code, 503)
+
+    def test_no_cross_group_fallback_or_force_refresh(self):
+        self.upstream.update(is_default=False, id=42)
+        res = self.client.get(self.view, headers=self.headers)
+        self.assertEqual(res.status_code, 403)
+        self.models.assert_not_awaited()
+        from server.custom import shared_pool
+        with mock.patch.object(shared_pool, 'member', return_value=True):
+            res = self.client.get(self.view + '&force=true', headers=self.headers)
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(len(res.json()['data']), 1)
+        self.models.assert_awaited_once_with('cn', force=False)
+
+    def test_invalid_or_partial_capabilities_are_not_authoritative(self):
+        for patch in ({'source': 'upstream'}, {'partial': True}, {'models': []}):
+            self.models.return_value = {**self.catalog, **patch}
+            answer = self.client.get(self.view, headers=self.headers).json()
+            self.assertTrue(answer['partial'])
+            self.assertIsNone(answer['data'][0]['video_capability'])
+        self.models.return_value = self.catalog
+        for broken in ({'complete': False}, {'resolutions': ['private-value']},
+                       {'aspectRatios': ['private-value']}, {'maxReferenceVideos': -1},
+                       {'audioMode': 'private-value'}, {'maxSeconds': 1000000}):
+            with mock.patch.dict(self.cap, broken):
+                answer = self.client.get(self.view, headers=self.headers)
+                self.assertTrue(answer.json()['partial'])
+                self.assertIsNone(answer.json()['data'][0]['video_capability'])
+                self.assertNotIn('private', answer.text)
+        self.models.side_effect = TimeoutError('private-value')
+        r = self.client.get(self.view, headers=self.headers)
+        self.assertTrue(r.json()['partial'])
+        self.assertNotIn('private', r.text)
+
+    def test_alias_and_actual_target_share_permissions(self):
+        db.set_setting('model_map', {'movie': 'demo-video'})
+        r = self.client.get(self.view, headers=self.headers_for(['movie']))
+        self.assertEqual([m['id'] for m in r.json()['data']], ['movie'])
+        self.assertNotIn('demo-video', r.text)
+        self.assertTrue(r.json()['data'][0]['video_capability']['complete'])
+        db.set_setting('model_map', {'demo-video': 'global:demo-video'})
+        self.assertEqual(self.client.get(self.view, headers=self.headers).json()['data'], [])
+
+    def test_realms_cannot_mix_and_quota_limits_still_apply(self):
+        k = keysvc.create_key('world', realm='global')
+        headers = {'Authorization': 'Bearer ' + k['key']}
+        r = self.client.get(self.view, headers=headers)
+        self.models.assert_awaited_once_with('global', force=False)
+        self.assertEqual([m['id'] for m in r.json()['data']], ['global:demo-video'])
+        db.set_setting('model_map', {'global:demo-video': 'demo-video'})
+        self.assertEqual(self.client.get(self.view, headers=headers).json()['data'], [])
+        k = keysvc.create_key('limited', daily_quota_credit=1)
+        keysvc.touch(k, '127.0.0.1', 1, 1)
+        r = self.client.get(self.view, headers={'Authorization': 'Bearer ' + k['key']})
+        self.assertEqual(r.status_code, 429)
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.models.await_count, 1)
+        self.assertEqual(self.pending(), 0)
+
+    def test_discrete_seconds_and_one_incomplete_model(self):
+        cap = dict(self.cap, supportedSeconds=[10, 5, 10])
+        cap.pop('minSeconds')
+        cap.pop('maxSeconds')
+        self.catalog['models'][0]['video_capability'] = cap
+        self.catalog['models'][1]['video_capability'] = None
+        doc = self.client.get(self.view, headers=self.headers_for([])).json()
+        self.assertTrue(doc['partial'])
+        self.assertEqual(doc['data'][0]['video_capability']['supportedSeconds'], [5, 10])
+        self.assertIsNone(doc['data'][1]['video_capability'])
+        self.assertEqual(len(doc['data']), 2)
+
+
 class CreditGuard(Fixture):
     def test_parallel_admission_and_exact_settlement(self):
         keysvc.touch(self.key, '127.0.0.1', 1, 19.5)
