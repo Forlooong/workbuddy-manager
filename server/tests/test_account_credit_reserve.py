@@ -4,6 +4,7 @@ from __future__ import annotations
 import io
 import json
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -13,6 +14,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from server import config, security
+from server.tests.upload_fixture import confirm_upload
 from server.routers import accounts
 from server.services import accountcache, filelock, spendguard, tencent, wb2api
 
@@ -309,7 +311,7 @@ class ReserveRouteTest(unittest.TestCase):
                                 headers={'content-type': 'application/json'})
             self.assertEqual(r.status_code, 400, r.text)
             bad = json.dumps(_document())[:-1] + ', ' + suffix + '}'
-            upload = self.client.post('/api/accounts/upload?overwrite=true',
+            upload = confirm_upload(self.client, '/api/accounts/upload?overwrite=true',
                                       files={'files': ('accounts.json', '[' + bad + ']')})
             self.assertTrue(upload.json()['rejected'])
             self.assertNotIn('private-', upload.text)
@@ -361,14 +363,20 @@ class ReserveRouteTest(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(data)) as z:
             content = json.loads(z.read(self.path.name))
 
+        now = int(time.time())
+        self.other.write_text(json.dumps(_document(refresh_succeeded_at=now - 60)), encoding='utf-8')
+        content['auth']['expiresAt'] = now + 7200
+        content['refresh_succeeded_at'] = now - 30
+
         def upload(doc: dict) -> dict:
-            return self.client.post('/api/accounts/upload?upstream_id=2&overwrite=true',
+            return confirm_upload(self.client, '/api/accounts/upload?upstream_id=2&overwrite=true',
                                     files={'files': ('account.json', json.dumps(doc))}).json()
 
         with mock.patch.object(tencent, '_atomic_write_json', wraps=tencent._atomic_write_json) as write:
             self.assertTrue(upload(content)['ok'])
             write.assert_called_once()
-        flat = {'uid': 'example', 'access_token': 'private-new'}
+        flat = {'uid': 'example', 'access_token': 'private-new', 'refresh_token': 'rt',
+                'expires_at': now + 7200, 'refresh_succeeded_at': now - 15}
         self.assertTrue(upload(flat)['ok'])
         saved = json.loads(self.other.read_text(encoding='utf-8'))
         self.assertEqual(saved['credit_reserve'], 25)
@@ -376,7 +384,7 @@ class ReserveRouteTest(unittest.TestCase):
         self.assertEqual(saved['auth']['accessToken'], 'private-new')
         self.assertTrue(upload(dict(content, credit_reserve=False))['rejected'])
         self.assertEqual(json.loads(self.other.read_text(encoding='utf-8')), saved)
-        self.assertTrue(upload(dict(flat, credit_reserve=0))['ok'])
+        self.assertTrue(upload(dict(flat, credit_reserve=0, refresh_succeeded_at=now))['ok'])
         self.assertNotIn('credit_reserve', json.loads(self.other.read_text(encoding='utf-8')))
 
     def test_probe_paths_keep_invalid_raw_value_for_fail_closed_check(self) -> None:

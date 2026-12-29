@@ -21,6 +21,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from server import config, db, security
+from server.tests.upload_fixture import confirm_upload
 from server.routers import accounts
 from server.services import accountcache, wb2api
 
@@ -144,7 +145,7 @@ class AccountCacheInvalidationTest(_CacheCase):
         self.assertEqual(self._list()['total'], 1)
 
         uploaded = json.loads(json.dumps(_payload(UID_B)))
-        r = self.client.post('/api/accounts/upload', files=[
+        r = confirm_upload(self.client, '/api/accounts/upload', files=[
             ('files', ('workbuddy-b.json', json.dumps(uploaded), 'application/json')),
         ])
         self.assertEqual(r.status_code, 200, r.text)

@@ -18,6 +18,7 @@ import datetime
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -28,6 +29,7 @@ from fastapi import FastAPI  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 from server import config, db, security  # noqa: E402
+from server.tests.upload_fixture import confirm_upload
 from server.routers import accounts as accounts_router, auth as auth_router, tokens as tokens_router  # noqa: E402
 from server.services import credits as creditsvc, globalinit, realm, tencent, wb2api  # noqa: E402
 
@@ -721,7 +723,7 @@ class GlobalInitRoutesAndUploadTest(unittest.TestCase):
             'account': {'uid': 'up-gl-1', 'nickname': 'UpGlobal'},
             'auth': {
                 'accessToken': 'AT-UP', 'refreshToken': 'RT-UP',
-                'expiresAt': 4102444800, 'domain': 'www.workbuddy.ai', 'realm': 'global',
+                'expiresAt': int(time.time()) + 7200, 'domain': 'www.workbuddy.ai', 'realm': 'global',
             },
         }
         init_ok = {
@@ -732,7 +734,7 @@ class GlobalInitRoutesAndUploadTest(unittest.TestCase):
         with mock.patch.object(tencent, 'init_global_account',
                                new=mock.AsyncMock(return_value=init_ok)) as init_fn, \
              mock.patch('server.routers.accounts.reload.request_reload_or_restart'):
-            r = self.client.post('/api/accounts/upload', files=[
+            r = confirm_upload(self.client, '/api/accounts/upload', files=[
                 ('files', ('up-gl.json', json.dumps(payload), 'application/json')),
             ])
         self.assertEqual(r.status_code, 200, r.text)
@@ -748,13 +750,13 @@ class GlobalInitRoutesAndUploadTest(unittest.TestCase):
             'account': {'uid': 'up-gl-2', 'nickname': 'UpGlobal2'},
             'auth': {
                 'accessToken': 'AT-UP2', 'refreshToken': 'RT-UP2',
-                'expiresAt': 4102444800, 'domain': 'www.workbuddy.ai', 'realm': 'global',
+                'expiresAt': int(time.time()) + 7200, 'domain': 'www.workbuddy.ai', 'realm': 'global',
             },
         }
         with mock.patch.object(tencent, 'init_global_account',
                                new=mock.AsyncMock(side_effect=RuntimeError('secret-internal-boom'))), \
              mock.patch('server.routers.accounts.reload.request_reload_or_restart'):
-            r2 = self.client.post('/api/accounts/upload', files=[
+            r2 = confirm_upload(self.client, '/api/accounts/upload', files=[
                 ('files', ('up-gl-2.json', json.dumps(payload2), 'application/json')),
             ])
         self.assertEqual(r2.status_code, 200, r2.text)
@@ -770,13 +772,13 @@ class GlobalInitRoutesAndUploadTest(unittest.TestCase):
             'account': {'uid': 'up-gl-3', 'nickname': 'UpGlobal3'},
             'auth': {
                 'accessToken': 'AT-UP3', 'refreshToken': 'RT-UP3',
-                'expiresAt': 4102444800, 'domain': 'www.workbuddy.ai', 'realm': 'global',
+                'expiresAt': int(time.time()) + 7200, 'domain': 'www.workbuddy.ai', 'realm': 'global',
             },
         }
         with mock.patch.object(config, 'GLOBAL_AUTO_INIT', False), \
              mock.patch.object(tencent, 'init_global_account', new=mock.AsyncMock()) as init_off, \
              mock.patch('server.routers.accounts.reload.request_reload_or_restart'):
-            r3 = self.client.post('/api/accounts/upload', files=[
+            r3 = confirm_upload(self.client, '/api/accounts/upload', files=[
                 ('files', ('up-gl-3.json', json.dumps(payload3), 'application/json')),
             ])
         self.assertEqual(r3.status_code, 200, r3.text)

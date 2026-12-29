@@ -398,14 +398,21 @@ export const accountApi = {
     });
     return response.data;
   },
-  upload: (files: File[], upstreamId?: number | null, overwrite = false) => {
+  upload: (files: File[], upstreamId?: number | null, overwrite = false, confirmation?: string) => {
     const body = new FormData();
+    if (confirmation) {
+      body.append('confirmation', confirmation);
+      body.append('trusted_source', 'true');
+    }
     files.forEach((file) => body.append('files', file, file.name));
     const group = groupQs(upstreamId);
     const separator = group ? '&' : '?';
     return http.post<{
       ok: boolean;
-      uploaded: Array<{file: string; uid: string; updated: boolean}>;
+      preview?: boolean;
+      confirmation?: string;
+      ready?: Array<{file: string; updated: boolean}>;
+      uploaded: Array<{file: string; uid: string; updated: boolean; sync_pending?: boolean}>;
       added: Array<{file: string; uid: string; updated: boolean}>;
       overwritten: Array<{file: string; uid: string; updated: boolean}>;
       rejected: Array<{file: string; uid?: string; message: string}>;

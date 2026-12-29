@@ -494,6 +494,11 @@ class CreditCacheScopeTest(unittest.IsolatedAsyncioTestCase):
     async def test_reimport_drops_only_old_results_after_successful_write(self):
         # 已经发出的请求在导入之后才返回。不得用旧成功覆盖余额或把旧失败算在新账号上。
         self.mark(self.b)
+        path = self.a / self.filename
+        snapshot = json.loads(path.read_bytes())
+        clock = int(time.time()) - 60
+        snapshot['refresh_succeeded_at'] = clock
+        path.write_text(json.dumps(snapshot), encoding='utf-8')
         for reply in ((False, None, '查询失败 code=401', []),
                       (False, None, '查询失败 account_restricted（HTTP 401）', []),
                       (True, 999, 'ok', [])):
@@ -508,11 +513,15 @@ class CreditCacheScopeTest(unittest.IsolatedAsyncioTestCase):
             self.fetch.side_effect = delayed
             pending = asyncio.create_task(accounts.account_credits(self.filename, True, 1))
             await asyncio.wait_for(started.wait(), 2)
-            upload = mock.Mock(filename='account.json', read=mock.AsyncMock(
-                return_value=b'{"uid":"same","accessToken":"reimported-test"}'))
+            clock += 1
+            upload = mock.Mock(filename='account.json', read=mock.AsyncMock(return_value=json.dumps({
+                'uid': 'same', 'accessToken': 'reimported-test', 'refreshToken': 'rt',
+                'refresh_succeeded_at': clock, 'expires_at': clock + 3600}).encode()))
             with mock.patch.object(accounts.security, 'audit'), mock.patch.object(accounts, 'client_ip'), \
                     mock.patch.object(accounts.reload, 'request_reload_or_restart'):
-                result = await accounts.upload_accounts(mock.Mock(), [upload], 1, overwrite=True)
+                args = (mock.Mock(), [upload], 1, True, {'username': 'admin'})
+                preview = await accounts.upload_accounts(*args)
+                result = await accounts.upload_accounts(*args, confirmation=preview['confirmation'], trusted_source=True)
             self.assertEqual(len(result['overwritten']), 1)
             finish.set()
             self.assertFalse((await pending)['ok'])

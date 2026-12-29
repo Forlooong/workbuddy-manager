@@ -16,11 +16,11 @@ from itertools import count
 from math import ceil
 from pathlib import Path
 
-from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 
 from .. import config, db, security, upstreamsvc
-from ..custom import shared_pool, task_gate
+from ..custom import import_check, shared_pool, task_gate
 from ..iputil import client_ip
 from ..logsafe import redact_log_text
 from ..services import (
@@ -50,17 +50,11 @@ def _export_account_name(path: Path) -> str:
     return path.name[:-len('.disabled')] if path.name.endswith('.disabled') else path.name
 
 
-class _InvalidUploadProxy(ValueError):
-    pass
-
-
 def _uploaded_account(raw: object, filename: str) -> dict:
     """Normalize supported exported account JSON into ``write_auth_file`` input."""
     if not isinstance(raw, dict):
         raise ValueError('账号条目必须是对象')
     validate_account_keys(raw)
-    realm = stored_realm(raw)
-
     if any(key in raw and not isinstance(raw[key], dict) for key in ('auth', 'account')):
         raise ValueError('账号身份和凭证必须为对象')
     account = raw.get('account', raw)
@@ -85,11 +79,18 @@ def _uploaded_account(raw: object, filename: str) -> dict:
                     item = str(item)
                 if not isinstance(item, str):
                     raise ValueError('账号字段类型异常')
+                if key == 'realm':
+                    item = item.strip().lower()
+                    if not item:
+                        continue
                 normalized.add(item)
         if len(normalized) > 1:
             raise ValueError('账号字段存在冲突')
         return normalized.pop() if normalized else ''
 
+    # Use the same realm resolver for nested and flat exports.
+    domain = field_text('domain')
+    realm = stored_realm({'realm': field_text('realm'), 'domain': domain})
     uid = field_text('uid', 'user_id', numeric=True).strip()
     access_token = field_text('accessToken', 'access_token')
     refresh_token = field_text('refreshToken', 'refresh_token')
@@ -124,9 +125,13 @@ def _uploaded_account(raw: object, filename: str) -> dict:
         raise ValueError('登录时间晚于当前时间')
     expires_at = timestamp('expiresAt', 'expires_at')
     seconds = timestamp('expiresIn', 'expires_in', duration=True)
-    if seconds:
-        relative = (issued or now) + seconds
-        if expires_at and issued and abs(expires_at - relative) > 30:
+    if seconds and not issued and not expires_at:
+        raise import_check.Rejected('只有相对有效期，缺少签发时间，请重新导出')
+    if seconds and not issued and expires_at > now + seconds + 30:
+        raise import_check.Rejected('绝对到期时间与相对有效期不符')
+    if seconds and issued:
+        relative = issued + seconds
+        if expires_at and abs(expires_at - relative) > 30:
             raise ValueError('有效期不一致')
         expires_at = min(expires_at, relative) if expires_at else relative
 
@@ -136,7 +141,7 @@ def _uploaded_account(raw: object, filename: str) -> dict:
         'refresh_token': refresh_token,
         'refresh_succeeded_at': issued,
         'expires_at': expires_at,
-        'domain': field_text('domain'),
+        'domain': domain,
         'realm': realm,
         'enterprise_id': field_text('enterpriseId', 'enterprise_id', numeric=True),
         'nickname': str(value('nickname', 'name') or ''),
@@ -232,105 +237,138 @@ async def upload_accounts(
     upstream_id: int | None = Query(None),
     overwrite: bool = Query(False),
     user: dict = Depends(security.require_session_admin),
+    confirmation: str = Form(''),
+    trusted_source: bool = Form(False),
+    response: Response = None,
 ) -> dict:
-    """Import one or more account JSON files, preserving the existing account flow."""
+    """Preview by default. Revalidate the same selection and current files before writing."""
+    if response is not None:
+        response.headers['Cache-Control'] = 'private, no-store'
     group = _group(upstream_id)
     auth_dir = _require_dir(group)
+    overwrite = overwrite is True
+    ticket = confirmation if isinstance(confirmation, str) else ''
+    if ticket and trusted_source is not True:
+        raise HTTPException(400, '请确认授权来源及独立使用范围')
+
     uploaded: list[dict] = []
     added: list[dict] = []
     overwritten: list[dict] = []
     rejected: list[dict] = []
     failed: list[dict] = []
-
-    for upload in files:
-        name = upload.filename or '未命名文件'
-        # 名字不是 .json 的，**在进 try 之前**直接给出可操作的原因。
-        #
-        # 以前这条检查抛的 ValueError 会落进下面 `except ValueError` 的兜底分支，
-        # 被统一换成「文件内容无效」——用户传 PDF / CSV / 或**直接传导出得到的
-        # ZIP 包**，看到那句话完全不知道下一步干什么（现场：连传两个非 JSON
-        # 文件都被这句打回；导出侧文案还写着「可直接用于另一台面板导入」，进一步
-        # 坐实了「ZIP 可以直接传」的误判）。这里把「支持什么、ZIP 该怎么办」一次说清。
-        if not name.lower().endswith('.json'):
-            failed.append({
-                'file': name,
-                'message': '只支持 .json 文件：请上传面板导出的账号 JSON（ZIP 导出包请先解压）',
-            })
+    parsed = []
+    manifest = []
+    counts = {}
+    for number, upload in enumerate(files, 1):
+        name = str(number)
+        if not (upload.filename or '').lower().endswith('.json'):
+            failed.append({'file': name, 'message': '只支持 .json 文件，请先解压 ZIP 导出包'})
             continue
         try:
             content = await upload.read(_ACCOUNT_UPLOAD_MAX_BYTES + 1)
             if len(content) > _ACCOUNT_UPLOAD_MAX_BYTES:
-                raise ValueError('文件不能超过 2 MB')
-            raw = load_account_json(content.decode('utf-8-sig'), upload=True)
-            for entry in _uploaded_entries(raw):
-                try:
-                    account = _uploaded_account(entry, name)
-                    if account['proxy']:
-                        try:
-                            config.account_proxy({'proxy': account['proxy']})
-                        except ValueError as exc:
-                            raise _InvalidUploadProxy(str(exc)) from exc
-                    filename, existed = tencent.write_auth_file(
-                        account, auth_dir, allow_overwrite=overwrite,
-                        imported_device_token=account['device_token'])
-                    renew.note_saved_expiry(account)
-                    creditsvc.credentials_changed(account['uid'], auth_dir)
-                    # 账号元数据已随凭据在同一把锁内一次写完，不再用旧快照二次覆盖。
-                    saved = wb2api._read_account_json(auth_dir / filename)
-                    if not existed:
-                        db.record_account_added(account['uid'], auth_dir)
-                    # 国际版账号导入后自动完成地区注册激活 + 领取 trial（非阻断：失败不回滚导入）。
-                    init_summary: dict | None = None
-                    if config.GLOBAL_AUTO_INIT and realm_of(saved.get('auth') or {}) == 'global':
-                        try:
-                            init_auth = globalinit.auth_dict_from_raw(
-                                saved, auth_dir, is_default_group=bool(group.get('is_default')))
-                            init_auth['_credit_file'] = filename
-                            init_summary = await globalinit.init_stored_account(init_auth, account['uid'])
-                        except Exception as exc:  # noqa: BLE001
-                            logger.warning('导入国际版账号自动初始化异常（%s）', type(exc).__name__)
-                            init_summary = {
-                                'ok': False,
-                                'registered': False,
-                                'trial_claimed': False,
-                                'region': '',
-                                'region_source': '',
-                                'activated': False,
-                                'message': '自动初始化失败',
-                            }
-                    reload.request_reload_or_restart(account['uid'], upstream=_reload_target(group))
-                    item: dict = {'file': filename, 'uid': account['uid'], 'updated': existed}
-                    if init_summary is not None:
-                        item['init'] = init_summary
-                    uploaded.append(item)
-                    (overwritten if existed else added).append(item)
-                except tencent.AccountExistsError as exc:
-                    rejected.append({'file': name, 'uid': exc.uid, 'message': '账号已存在，未覆盖'})
-                except tencent.AuthFileChangedError:
-                    rejected.append({'file': name, 'message': '账号身份不一致或存在较新的登录，未覆盖'})
-                except RefreshLockBusy:
-                    rejected.append({'file': name, 'message': '账号正在更新，请稍后重试导入'})
-                except _InvalidUploadProxy:
-                    logger.info('导入账号线路校验失败')
-                    rejected.append({'file': name, 'message': '账号线路无效'})
-                except ValueError:
-                    logger.info('导入账号条目校验失败')
-                    rejected.append({'file': name, 'message': '账号条目无效'})
-                except Exception as exc:
-                    logger.warning('账号条目导入失败（%s）', type(exc).__name__)
-                    failed.append({'file': name, 'message': '账号导入失败'})
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            logger.info('账号文件格式校验失败（%s）', type(exc).__name__)
-            failed.append({'file': name, 'message': '文件格式无效'})
-        except ValueError as exc:
-            if str(exc) == '文件不能超过 2 MB':
                 failed.append({'file': name, 'message': '文件不能超过 2 MB'})
-            else:
-                logger.info('账号文件校验失败')
-                failed.append({'file': name, 'message': '文件内容无效'})
+                continue
+            manifest.append((number, hashlib.sha256(content).hexdigest()))
+            entries = _uploaded_entries(load_account_json(content.decode('utf-8-sig'), upload=True))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            failed.append({'file': name, 'message': '文件格式无效'})
+            continue
+        except (OSError, ValueError, RecursionError):
+            failed.append({'file': name, 'message': '文件内容无效'})
+            continue
+        for index, entry in enumerate(entries, 1):
+            place = f'{number}.{index}'
+            try:
+                account = _uploaded_account(entry, place)
+                uid = account['uid']
+                counts[uid] = counts.get(uid, 0) + 1
+                parsed.append((place, account))
+            except import_check.Rejected as exc:
+                rejected.append({'file': place, 'message': str(exc)})
+            except (ValueError, TypeError, RecursionError, OverflowError):
+                rejected.append({'file': place, 'message': '账号条目无效或字段冲突'})
+
+    try:
+        rows, holds = import_check.inventory(auth_dir)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(409, '账号目录不可用或身份异常，未导入，请核对分组') from exc
+    accepted = []
+    targets = []
+    for place, account in parsed:
+        try:
+            if counts[account['uid']] != 1:
+                raise import_check.Rejected('同一批次有重复账号，已全部跳过')
+            target = import_check.check(account, auth_dir, rows, holds, overwrite)
+        except import_check.Rejected as exc:
+            rejected.append({'file': place, 'message': str(exc)})
+            continue
+        account['_login_target'] = target
+        targets.append((place, target))
+        accepted.append((place, account))
+
+    proof = import_check.confirm(user, group, overwrite, manifest, targets, ticket)
+    if not ticket:
+        return {
+            'preview': True, 'confirmation': proof if targets else '',
+            'ready': [{'file': place, 'updated': bool(target[1])} for place, target in targets],
+            'ok': not failed and not rejected, 'uploaded': [], 'added': [], 'overwritten': [],
+            'rejected': rejected, 'failed': failed,
+        }
+    if not proof or not targets:
+        raise HTTPException(409, '预检已过期或文件、账号状态已变化，请重新预检')
+
+    for place, account in accepted:
+        if account['expires_at'] <= time.time():
+            rejected.append({'file': place, 'message': '授权已过期，请重新登录'})
+            continue
+        try:
+            filename, existed = tencent.write_auth_file(
+                account, auth_dir, allow_overwrite=overwrite,
+                imported_device_token=account['device_token'])
+        except (tencent.AccountExistsError, tencent.AuthFileChangedError, RefreshLockBusy, ValueError):
+            rejected.append({'file': place, 'message': '账号已变更或正在更新，请重新预检'})
+            continue
         except Exception as exc:
-            logger.warning('账号文件导入失败（%s）', type(exc).__name__)
-            failed.append({'file': name, 'message': '文件导入失败'})
+            logger.warning('账号条目导入失败（%s）', type(exc).__name__)
+            failed.append({'file': place, 'message': '账号导入失败'})
+            continue
+
+        # The atomic write has committed. Never invite a retry if a later step fails.
+        item: dict = {'file': filename, 'uid': account['uid'], 'updated': existed}
+        uploaded.append(item)
+        (overwritten if existed else added).append(item)
+        try:
+            renew.note_saved_expiry(account)
+            creditsvc.credentials_changed(account['uid'], auth_dir)
+            if not existed:
+                db.record_account_added(account['uid'], auth_dir)
+            # 国际版账号导入后自动完成地区注册激活 + 领取 trial（非阻断：失败不回滚导入）。
+            init_summary: dict | None = None
+            if config.GLOBAL_AUTO_INIT and account['realm'] == 'global':
+                try:
+                    saved = wb2api._read_account_json(auth_dir / filename)
+                    init_auth = globalinit.auth_dict_from_raw(
+                        saved, auth_dir, is_default_group=bool(group.get('is_default')))
+                    init_auth['_credit_file'] = filename
+                    init_summary = await globalinit.init_stored_account(init_auth, account['uid'])
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning('导入国际版账号自动初始化异常（%s）', type(exc).__name__)
+                    init_summary = {
+                        'ok': False,
+                        'registered': False,
+                        'trial_claimed': False,
+                        'region': '',
+                        'region_source': '',
+                        'activated': False,
+                        'message': '自动初始化失败',
+                    }
+            if init_summary is not None:
+                item['init'] = init_summary
+            reload.request_reload_or_restart(account['uid'], upstream=_reload_target(group))
+        except Exception as exc:
+            logger.warning('账号已保存，导入后同步失败（%s）', type(exc).__name__)
+            item['sync_pending'] = True
 
     if uploaded or rejected:
         ip = client_ip(request)

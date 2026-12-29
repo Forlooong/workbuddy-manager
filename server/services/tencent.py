@@ -847,7 +847,7 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
         raise ValueError(f'账号 uid 形态异常，已拒绝写入（{uid[:40]!r}）')
     base = auth_dir or config.AUTH_DIR
     base.mkdir(parents=True, exist_ok=True)
-    peers = shared_pool.peers(base)
+    peers = shared_pool.peers(base, for_write=True)
     if peers:
         with file_lock(config.AUTH_DIR / ('.shared-' + uid)):
             if any(find_auth_file_for_uid(uid, peer) for peer in peers):

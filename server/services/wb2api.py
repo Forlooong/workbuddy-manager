@@ -834,7 +834,7 @@ def move_auth_account(filename: str, src_dir: Path, dst_dir: Path, *, expected_u
         moving = str((row.get('account') or {}).get('uid') or row.get('uid') or '')
         if expected_uid is not None and moving != expected_uid:
             raise FileExistsError('账号已变更，请刷新后重试')
-        if peers := shared_pool.peers(dst_dir):
+        if peers := shared_pool.peers(dst_dir, for_write=True):
             if not moving or any(find_auth_file_for_uid(moving, path)
                                  for path in (dst_dir, *peers) if path != src_dir):
                 raise FileExistsError('共享池已有该账号或无法确认身份')

@@ -89,6 +89,8 @@ jobs:
           python -m unittest server.tests.test_automatic_credits server.tests.test_credit_cache_scope \
             server.tests.test_credit_sessions server.tests.test_realm_isolation server.tests.test_request_binding \
             server.tests.test_refresh_coordination server.tests.test_refresh_lock server.tests.test_checkin_activity_status
+          python -m unittest server.tests.test_import_preflight server.tests.test_account_upload server.tests.test_realm \
+            server.tests.test_account_credit_reserve server.tests.test_account_added_time server.tests.test_global_auto_init
           python server/tests/check_stream_payload.py
       - name: Test usage accounting, Kimi pricing and price overrides
         run: |

@@ -42,8 +42,14 @@ def managed(group: dict) -> bool:
     return bool(_paths()) if group.get('is_default') else member(group)
 
 
-def peers(directory) -> tuple[Path, ...]:
+def peers(directory, *, for_write=False) -> tuple[Path, ...]:
     paths = _paths()
+    if for_write and not paths and directory:
+        extra = os.getenv('WB_SHARED_AUTH_DIR')
+        if (extra or os.getenv('WB_SHARED_GROUP_ID')) and (
+                Path(directory).absolute() == Path(config.AUTH_DIR).absolute()
+                or (extra and Path(directory).absolute() == Path(extra).absolute())):
+            raise ValueError('共享账号目录不可用，无法确认是否重复')
     if not directory or not paths:
         return ()
     this = Path(directory).absolute()
