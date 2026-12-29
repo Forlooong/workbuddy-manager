@@ -27,7 +27,7 @@ import httpx
 from .. import config
 from ..custom import billing_observation, shared_pool, task_gate
 from ..logsafe import redact_log_text
-from . import checkinstatus, resourcesummary, spendbalance, spendguard, upstreamerrors
+from . import checkinstatus, resourcesummary, spendbalance, spendguard, streamdecode, upstreamerrors
 from .realm import (
     CN,
     GLOBAL,
@@ -1502,11 +1502,19 @@ def _account_error_code(signal: str, status: int) -> int:
     return status if status in (400, 401, 403) else 401
 
 
-def _credit_failure(resp: httpx.Response, code: int, auth: dict, *, enterprise: bool = False) -> str:
+def _credit_failure(resp: httpx.Response, code: int | None, auth: dict, *, enterprise: bool = False) -> str:
     # 只把服务端的等待秒数交回本次查询，不保留原始头、错误正文或凭据。
     timing = auth.get('_credit_timing')
+<<<<<<< HEAD
     if isinstance(timing, dict) or resp.status_code == 429:
         text = getattr(resp, 'text', '')
+||||||| 12e443c6
+    if isinstance(timing, dict):
+        text = getattr(resp, 'text', '')
+=======
+    if isinstance(timing, dict):
+        text = getattr(resp, 'text', '') if code is not None else ''
+>>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
         wait = upstreamerrors.retry_seconds(getattr(resp, 'headers', None),
                                             text if isinstance(text, str) and len(text) <= 1 << 20 else '')
         if wait or resp.status_code == 429 or code in (429, 6020):
@@ -1515,9 +1523,18 @@ def _credit_failure(resp: httpx.Response, code: int, auth: dict, *, enterprise: 
             if isinstance(timing, dict):
                 timing['retry_after'] = wait or 60
     prefix = '企业额度查询失败' if enterprise else '查询失败'
+    if code is None:
+        return f'{prefix}，账单回执无效或已被缓存'
     signal = _response_auth_signal(resp)
+<<<<<<< HEAD
     billing_observation.observe(resp, signal)
     if not signal:
+||||||| 12e443c6
+    if not signal:
+=======
+    # _credit_envelope 已排除带认证挑战和明确拒绝的 401，具体的撤销、失效或受限仍优先。
+    if not signal or (resp.status_code == 401 and signal == 'auth_rejected' and code in (429, 6020)):
+>>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
         return f'{prefix} code={code}'
     # 访问令牌过期时仍可正常续期。政策限制与过期都不应计入连续 401。
     if signal in ('account_restricted', 'token_expired', 'auth_gateway_unavailable'):
@@ -1537,12 +1554,51 @@ def _credit_exception(exc: Exception) -> str:
     return '未能确认账单数据'
 
 
-def _credit_envelope(resp: httpx.Response) -> tuple[int, Any]:
-    # 代理拒绝、节流与临时服务错误优先于响应体，不能拿错误页里的 code
-    # 给账号累计登录失败，也不能把 5xx 中的旧账单当成一次成功查询。
-    if resp.status_code in (407, 429) or resp.status_code >= 500:
+def _credit_401_code(body: dict, headers) -> int:
+    """仅无认证挑战和业务拒绝的外层 401 可按明确的账单限流处理。"""
+    if isinstance(headers, Mapping) and any(
+            k.lower() == 'www-authenticate' and str(v).strip() for k, v in headers.items()):
+        return 401
+    error = body.get('error')
+    if isinstance(error, str) and error.strip().casefold() in ('401', 'invalid_token', 'auth_rejected', 'unauthorized'):
+        return 401
+    # 与 auth_signal 核对相同的业务层，不读取回显或元数据。只有最外层 code
+    # 可以重复 HTTP 状态，内部的 401 属于明确的认证拒绝。
+    rates = set()
+    for node in (body, error, body.get('data'), body.get('exterror'),
+                 error.get('data') if isinstance(error, dict) else None):
+        if not isinstance(node, dict):
+            continue
+        for key in ('code', 'errcode', 'error_code'):
+            value = str(node.get(key, '')).strip()
+            if value in ('429', '6020'):
+                rates.add(int(value))
+            elif value not in ('', '0', '200', '400') and not (node is body and key == 'code' and value == '401'):
+                return 401
+    return min(rates, default=401)
+
+
+def _credit_envelope(resp: httpx.Response) -> tuple[int | None, Any]:
+    # 与 _response_auth_signal 接受的状态保持一致，跳转、路由错误和请求超时
+    # 的正文即使带着旧 401 或 12153，也不能累计登录失败。
+    if resp.status_code not in (200, 400, 401, 403):
         return resp.status_code, None
-    return _envelope(resp)
+    # 旧账单既不能触发重登，也不能清除已确认的告警。仍保留服务端等待头。
+    raw = getattr(resp, 'content', None)
+    headers = getattr(resp, 'headers', None)
+    if ((isinstance(raw, bytes) and len(raw) > 1 << 20)
+            or (isinstance(headers, Mapping) and headers.get('Age') not in (None, '0'))):
+        return None, None
+    code, data = _envelope(resp)
+    if ((resp.status_code != 200 or code not in (0, 200))
+            and isinstance(raw, bytes) and raw.removeprefix(b'\xef\xbb\xbf').lstrip().startswith(b'{')):
+        try:
+            body = json.loads(raw, object_pairs_hook=_login_object)
+        except (ValueError, RecursionError):
+            return None, None
+        if resp.status_code == 401:
+            return _credit_401_code(body, headers), None
+    return (401, None) if resp.status_code == 401 else (code, data)
 
 
 @task_gate.coordinated('balance')
@@ -1598,7 +1654,7 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
                 if isinstance(guard := auth['_spend_check'], spendguard.SpendGuard):
                     guard.observe(resp)
                 return True, spendbalance.read_balance(resp, uid=auth.get('uid')), '查询成功', []
-            code, data = _credit_envelope(resp)
+            code, _ = _credit_envelope(resp)
             if resp.status_code != 200 or code not in (0, 200):
                 return False, None, _credit_failure(resp, code, auth), []
             kind, items = resourcesummary.rows(resp, uid)
@@ -1613,43 +1669,44 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
                     code, _ = _credit_envelope(detail)
                     if detail.status_code != 200 or code not in (0, 200):
                         return False, None, _credit_failure(detail, code, auth), []
-                    kind, items = resourcesummary.rows(detail, uid)
+                    kind, items = resourcesummary.rows(detail, uid, detail=True)
                     if kind != 'accounts':
                         return False, None, '套餐明细无法识别', []
                     details.extend(p for p in resourcesummary.packages(items, detail=True)
                                    if p.code in body['PackageCodes'])
-                expires = [{'at': p.expiry, 'amount': _round_credits(float(p.remain)), 'created': p.created}
-                           for p in resourcesummary.expiring(summary, details)]
-                return True, _round_credits(float(sum(p.remain for p in summary))), '查询成功', expires
+
+                def dated(*, previous: bool = False) -> list[dict]:
+                    return [{'at': p.expiry, 'amount': float(p.remain), 'created': p.created}
+                            for p in resourcesummary.expiring(summary, details, previous=previous)]
+
+                projection = auth.get('_credit_projection')
+                return _personal_credit_result(float(sum(p.remain for p in summary)), dated(),
+                                               projection, dated(previous=True) if isinstance(projection, dict) else None)
 
         # 部分上游仍在新版 URL 直接返回 Accounts。保留原有金额钳位，不把缺字段当成 0。
-        accounts = _extract_resource_accounts(data)
-        if accounts is None or not _has_legacy_balances(accounts):
+        accounts = resourcesummary.legacy_accounts(items)
+        if not _has_legacy_balances(accounts):
             return False, None, '无法确认积分包余额', []
         if auth.get('_strict_credits') and not _verified_packages(accounts):
             return False, None, '无法确认积分包余额', []
         total = 0.0
         expiries: list[dict] = []
+        previous_expiries: list[dict] = []
         for item in accounts:
-            if not isinstance(item, dict):
-                continue
-            # 资源点包（CapacityUnit=point，例如「Buddy AI体验版资源点包」15000）
-            # 不是对话积分，不能计入余额/到期列表（issue #534）。字段缺失时按
-            # credits 兼容旧响应。
-            if not _is_credit_package(item):
-                continue
             # 逐个套餐钳负值**再**累加，与上游同序（其 `if r < 0 { r = 0 }` 在
             # `remain += r` 之前）。顺序不能换：先求和再钳的话，一个 -100 的坏
             # 套餐会从合计里扣掉 100，而上游只把它当 0 —— 同一个账号我们显示的
             # 余额会比上游少，用户对不上账。
             remain = max(0.0, _package_remain(item))
             total += remain
-            at = _package_expiry(item) if remain > 0 else None
-            if at is not None:
-                expiries.append({'at': at, 'amount': _round_credits(remain),
-                                'created': _package_created(item)})
-        expiries.sort(key=lambda e: e['at'])
-        return True, _round_credits(total), '查询成功', expiries
+            if not remain:
+                continue
+            created = _package_created(item)
+            if (at := item['_resolved_expiry']) is not None:
+                expiries.append({'at': at, 'amount': remain, 'created': created})
+            if (at := _package_expiry(item)) is not None:
+                previous_expiries.append({'at': at, 'amount': remain, 'created': created})
+        return _personal_credit_result(total, expiries, auth.get('_credit_projection'), previous_expiries)
     except Exception as exc:  # noqa: BLE001
         return False, None, f'查询异常: {_credit_exception(exc)}', []
 
@@ -1690,7 +1747,7 @@ async def _fetch_enterprise_credits(
         if remain is None:
             return True, None, '企业额度不限量', []
 
-        credits = _round_credits(float(remain))
+        credits = _credit_amount(float(remain))
 
         expiries: list[dict] = []
         if at is not None and remain > 0:
@@ -2263,27 +2320,6 @@ def _as_int(v: object) -> int:
         return 0
 
 
-def _extract_resource_accounts(data: object) -> list | None:
-    """不同层级的信封包装，尽量把套餐数组取出来。"""
-    cur = data
-    for _ in range(4):
-        if isinstance(cur, dict):
-            if 'Accounts' in cur and isinstance(cur['Accounts'], list):
-                return cur['Accounts']
-            # 逐层下钻：Response / Data / data 等
-            for key in ('Response', 'Data', 'data', 'response'):
-                if isinstance(cur.get(key), (dict, list)):
-                    cur = cur[key]
-                    break
-            else:
-                return None
-        elif isinstance(cur, list):
-            return cur
-        else:
-            return None
-    return None
-
-
 def _num(item: dict, key: str) -> float:
     """取数值字段，非数值（含 null / 布尔 / 字符串）一律按 0。"""
     v = item.get(key)
@@ -2292,23 +2328,25 @@ def _num(item: dict, key: str) -> float:
     return float(v)
 
 
-def _round_credits(v: float) -> int | float:
-    """积分的对外形态：整数去掉小数尾（1000.0 → 1000），否则保留两位。"""
-    return int(v) if float(v).is_integer() else round(float(v), 2)
+def _credit_amount(value: float) -> int | float:
+    """账号之间也会合计。传递账单精度，避免单笔 0.006 在汇总前变成 0.01。"""
+    return int(value) if float(value).is_integer() else value
 
 
-def _is_credit_package(item: dict) -> bool:
-    """该套餐是否是对话积分（CapacityUnit=credits）。
-
-    腾讯账单里混着「资源点包」：CapacityUnit/OriginUnit 是 `point`，属于云服务
-    资源点，不是对话积分（issue #534：15000 资源点包被算进余额，17100 vs 实际
-    2100）。只认 credits；字段缺失/为空按 credits 兼容旧响应与测试夹具。
-    """
-    unit = (item.get('CapacityUnit') or item.get('capacityUnit')
-            or item.get('OriginUnit') or item.get('originUnit'))
-    if not isinstance(unit, str) or not unit.strip():
-        return True
-    return unit.strip().lower() in ('credits', 'credit')
+def _personal_credit_result(total: float, expiries: list[dict], projection: dict | None = None,
+                            previous: list[dict] | None = None) -> tuple[bool, int | float, str, list[dict]]:
+    expiries.sort(key=lambda e: e['at'])
+    for entry in expiries:
+        entry['amount'] = _credit_amount(entry['amount'])
+    if isinstance(projection, dict) and previous is not None:
+        previous.sort(key=lambda e: e['at'])
+        # 用 v2.19.0 单批金额的舍入规则与升级前的流水基线比较。
+        if len(previous) == 1:
+            amount = previous[0]['amount']
+            previous[0]['amount'] = round(amount, 2) or amount
+        if previous != expiries:
+            projection['previous'] = previous
+    return True, _credit_amount(total), '查询成功', expiries
 
 
 def _credit_number(value: object) -> bool:
@@ -2317,22 +2355,14 @@ def _credit_number(value: object) -> bool:
 
 def _has_legacy_balances(accounts: list) -> bool:
     for item in accounts:
-        if not isinstance(item, dict):
+        value = item.get('CycleCapacityRemain' if _num(item, 'CycleCapacitySize') > 0 else 'CapacityRemain')
+        if type(value) not in (int, float) or not math.isfinite(value):
             return False
-        if _is_credit_package(item):
-            value = item.get('CycleCapacityRemain' if _num(item, 'CycleCapacitySize') > 0 else 'CapacityRemain')
-            if type(value) not in (int, float) or not math.isfinite(value):
-                return False
     return True
 
 
 def _verified_packages(accounts: list) -> bool:
-    found = False
     for item in accounts:
-        if not isinstance(item, dict):
-            return False
-        if not _is_credit_package(item):
-            continue
         size = item.get('CycleCapacitySize', 0)
         if not _credit_number(size):
             return False
@@ -2340,8 +2370,7 @@ def _verified_packages(accounts: list) -> bool:
             return False
         if not _credit_number(item.get('CycleCapacityRemain' if size > 0 else 'CapacityRemain')):
             return False
-        found = True
-    return found
+    return bool(accounts)
 
 
 def _package_remain(item: dict) -> float:
@@ -2391,28 +2420,109 @@ def _package_created(item: dict) -> int:
 
 
 def _package_expiry(item: dict) -> int | None:
-    """套餐到期时刻（epoch 秒，绝对时刻）。字段缺失/空/解析失败 → None。
-
-    解析失败返回 None 而不是抛错：到期时间是锦上添花的展示字段，不能因为它
-    让整次积分查询失败（上游对解析失败也是保守忽略）。
-    """
+    """仅按 v2.19.0 的 Accounts 解析规则重建流水基线，展示日期由 resourcesummary 解析。"""
     raw = item.get('CycleEndTime')
-    if not isinstance(raw, str) or not raw.strip():
-        return None
+    if isinstance(raw, str) and raw.strip():
+        try:
+            naive = datetime.strptime(raw.strip(), _PACKAGE_END_LAYOUT)
+            stamp = int(naive.replace(tzinfo=_PACKAGE_END_TZ).timestamp())
+            if 0 < stamp < 253402214400:
+                return stamp
+        except (ValueError, OverflowError, OSError):
+            pass
+    return item.get('_expiry_fallback')
+
+
+DEFAULT_PROBE_MODEL = 'glm-5.2'
+_PROBE_MAX_BYTES = 1 << 20
+_PROBE_TAIL_SECONDS = 0.25
+
+
+async def _probe_payloads(chunks):
+    """探测只请求一个 token。读取有界的完整 JSON 或 SSE 事件，忽略注释和其它字段。"""
+    buffer = bytearray()
+    events = streamdecode.SSEEvents(_PROBE_MAX_BYTES)
+    offset = 0
+    first = True
+    document = False
+    async for chunk in chunks:
+        if len(buffer) + len(chunk) > _PROBE_MAX_BYTES:
+            raise OverflowError('探测响应格式异常')
+        scan = len(buffer)
+        buffer.extend(chunk)
+        if document:
+            continue
+        while (end := buffer.find(b'\n', scan)) >= 0:
+            line = buffer[offset:end].strip()
+            offset = scan = end + 1
+            if first and line:
+                first = False
+                if line.startswith(b'{'):
+                    # 不能把缩进 JSON 中某一行或 data 字段的内容当成独立的错误。
+                    document = True
+                    break
+            if parsed := events.line(line.decode('utf-8', errors='replace')):
+                yield parsed
+            if events.done:
+                yield None, '[DONE]'
+                return
+    tail = buffer[offset:].strip()
+    if document or (first and tail.startswith(b'{')):
+        try:
+            event = json.loads(buffer)
+        except (ValueError, RecursionError):
+            return
+        if isinstance(event, dict):
+            yield event, buffer.decode('utf-8', errors='replace')
+    elif parsed := events.line(tail.decode('utf-8', errors='replace')):
+        yield parsed
+
+
+async def _probe_stream(resp, model: str, started: float, wait_info: dict | None) -> tuple[bool, str]:
+    """首个正文之后短暂读取终态，防止紧随其后的拒绝被首字覆盖。"""
+    result = None
+    deadline = asyncio.timeout(30)
     try:
-        naive = datetime.strptime(raw.strip(), _PACKAGE_END_LAYOUT)
-    except ValueError:
-        return None
-    return int(naive.replace(tzinfo=_PACKAGE_END_TZ).timestamp())
+        async with deadline:
+            async for event, payload in _probe_payloads(resp.aiter_bytes()):
+                if event is None:
+                    return result or (False, '上游流已结束，但未返回有效模型输出')
+                choices = event.get('choices')
+                if upstreamerrors.chat_failure(event):
+                    return False, _probe_failure(200, payload, getattr(resp, 'headers', None), wait_info=wait_info)
+                if result or not isinstance(choices, list):
+                    continue
+                for choice in choices:
+                    if not isinstance(choice, dict):
+                        continue
+                    delta = choice.get('delta') or choice.get('message') or {}
+                    content = isinstance(delta, dict) and any(
+                        delta.get(k) for k in ('content', 'reasoning_content', 'tool_calls'))
+                    if content or choice.get('finish_reason') in ('stop', 'length', 'tool_calls'):
+                        elapsed = int((time.time() - started) * 1000)
+                        result = True, f'连通正常（{model}，{elapsed}ms）'
+                        deadline.reschedule(asyncio.get_running_loop().time() + _PROBE_TAIL_SECONDS)
+                        break
+    except TimeoutError:
+        if not deadline.expired():
+            raise
+        if not result:
+            return False, '探测超时，未返回有效模型输出'
+    except OverflowError:
+        return False, '探测响应格式异常'
+    return result or (False, '上游未返回有效模型输出')
 
 
-async def probe_account(auth: dict, model: str = 'glm-5.2') -> tuple[bool, str]:
+
+
+async def probe_account(auth: dict, model: str = DEFAULT_PROBE_MODEL, *,
+                        wait_info: dict | None = None) -> tuple[bool, str]:
     """以最小**流式**对话请求探测账号可用性。
 
     必须用流式：上游强制要求 stream=true，非流式会返回
     code=11101「Non-stream chat request is currently not supported」
     （见 workbuddy2api payload.go 中强制 obj["stream"]=true 的处理）。
-    因此这里发起流式请求，读到首个数据块即判定可用，随即断开。
+    探测只请求一个 token，读到有效输出后短暂检查有无紧随的错误帧。
 
     请求头复刻上游 ChatHeaders：缺失字段用 X-No-* 约定。
     国内版带 X-Enterprise-Id / X-Domain（有值则带、否则 X-No-*）；
@@ -2516,46 +2626,8 @@ async def probe_account(auth: dict, model: str = 'glm-5.2') -> tuple[bool, str]:
                             return False, _probe_failure(resp.status_code, '', response_headers)
                         if idx + 1 < len(paths) and _missing_chat_path(resp.status_code, raw, response_headers):
                             continue
-                        return False, _probe_failure(resp.status_code, raw, response_headers)
-                    # SSE 心跳、角色预告和 error 帧都不代表模型可用。
-                    # 只在实际输出或正常完成时成功，防止错误探测清掉网关误标。
-                    buffer = b''
-                    async for chunk in resp.aiter_bytes():
-                        buffer += chunk
-                        while b'\n' in buffer:
-                            line, buffer = buffer.split(b'\n', 1)
-                            line = line.strip()
-                            if line.startswith(b'{'):
-                                raw_event = line
-                            elif line.startswith(b'data:'):
-                                raw_event = line[5:].strip()
-                            else:
-                                continue
-                            if raw_event == b'[DONE]':
-                                return False, '上游流已结束，但未返回有效模型输出'
-                            try:
-                                event = json.loads(raw_event)
-                            except (ValueError, UnicodeDecodeError):
-                                continue
-                            if not isinstance(event, dict):
-                                continue
-                            if event.get('error') or event.get('code') not in (None, 0, 200, '0', '200'):
-                                return False, _probe_failure(200, raw_event.decode('utf-8', errors='replace'),
-                                                             response_headers)
-                            for choice in event.get('choices') or []:
-                                delta = choice.get('delta') or choice.get('message') or {}
-                                if any(delta.get(k) for k in ('content', 'reasoning_content', 'tool_calls')) or \
-                                        choice.get('finish_reason') in ('stop', 'length', 'tool_calls'):
-                                    elapsed = int((_time.time() - started) * 1000)
-                                    return True, f'连通正常（{model}，{elapsed}ms）'
-                        if len(buffer) > 1024 * 1024:
-                            return False, '探测响应格式异常'
-                    # 部分服务用 HTTP 200 和单个 JSON 错误对象结束流。
-                    if buffer.lstrip().startswith((b'{', b'data:')):
-                        raw = buffer.lstrip().removeprefix(b'data:').strip().decode('utf-8', errors='replace')
-                        if raw.startswith('{'):
-                            return False, _probe_failure(200, raw, response_headers)
-                    return False, '上游未返回有效模型输出'
+                        return False, _probe_failure(resp.status_code, raw, response_headers, wait_info=wait_info)
+                    return await _probe_stream(resp, model, started, wait_info)
         return False, '所有候选路径均不可用'
     except Exception as exc:  # noqa: BLE001
         return False, f'请求异常: {err_text(exc)}'
@@ -2576,7 +2648,7 @@ def _retry_disabled(raw: str) -> bool:
 
 def _dispatch_auth_signal(status: int, raw: str, headers, code: object) -> str:
     """网关状态与错误信封不一致时停止请求，不据此作废凭据。"""
-    signal = upstreamerrors.auth_signal(status, raw, headers)
+    signal = upstreamerrors.auth_signal(status, raw, headers, access_only=True)
     if not signal and status not in (401, 402, 403, 429, 503) and str(code).strip() in (
             '401', '12153', 'invalid_grant', 'token_revoked', 'token_expired',
             'session_dead', 'auth_rejected', 'account_restricted'):
@@ -2612,11 +2684,12 @@ def _dispatch_rejection(response) -> tuple[int, str, str, int | None] | None:
     if status in (401, 402, 429, 503):
         if status != 429 or key not in ('6004', '6020', '14017', '14018'):
             key = str(status)
-    elif _provider_rate_limit(key, message):
+    elif _provider_rate_limit(key, message) or (
+            not signal and (200 <= status < 300 or status == 400) and upstreamerrors.provider_rate(raw)):
         status, key = 429, '429'
     elif key in ('401', '402', '403', '429', '503'):
         status = int(key)
-    elif key in ('6004', '6020'):
+    elif key in ('6004', '6020', 'rate_limit_exceeded'):
         status = 429
     elif key == '14018':
         status = 402
@@ -2643,19 +2716,37 @@ def _missing_chat_path(status: int, raw: str, headers) -> bool:
                                       '404 not found', '405 method not allowed', 'missing path')
 
 
-def _probe_failure(status: int, raw: str, headers) -> str:
+def _probe_failure(status: int, raw: str, headers, *, wait_info: dict | None = None) -> str:
     if 300 <= status < 400:
         return _probe_auth_message('auth_gateway_unavailable')
     code, message = _parse_error_body(raw, status)
+    if status == 503 or (status == 200 and 'no_healthy_account' in raw):
+        try:
+            pool = upstreamerrors.pool_error(503, json.loads(raw))
+        except (ValueError, RecursionError):
+            pool = None
+        if pool:
+            # 池层拒绝不代表本次探测的凭证已失效，保留明确的上游原因。
+            wait = None
+            if upstreamerrors.pool_wait_allowed(pool):
+                wait = upstreamerrors.retry_seconds(headers, raw)
+            return '上游返回 code=503，' + pool['message'] + (f'等待 {wait} 秒。' if wait else '')
     signal = _dispatch_auth_signal(status, raw, headers, code)
     if signal:
         return _probe_auth_message(signal)
+    if (200 <= status < 300 or status in (400, 429)) and (rate := upstreamerrors.provider_rate(raw)):
+        wait = upstreamerrors.retry_seconds(headers, raw)
+        if rate == 'model_busy' and wait and wait_info is not None:
+            # 只有真实模型探测的结构化回执可建立等待，余额预检和提示文案都不参与。
+            wait_info.update(reason=rate, retry_after=wait)
+        return '上游返回 code=' + upstreamerrors.provider_rate_error(rate, wait)['message']
     key = str(code).strip()
     if status == 503:
         key = '503'
     elif status == 402:
         key = '402'
-    elif _provider_rate_limit(key, message) or (status == 429 and key not in ('6004', '6020', '14017', '14018')):
+    elif (key == 'rate_limit_exceeded' or _provider_rate_limit(key, message)
+          or (status == 429 and key not in ('6004', '6020', '14017', '14018'))):
         key = '429'
     if key in ('11-128', '11128'):
         reason = '渠道校验未通过' if _is_channel_check(code, raw) else '上游拒绝了请求内容或格式'
@@ -2711,7 +2802,7 @@ def classify_probe_result(ok: bool, message: str) -> tuple[str, str | None]:
         return 'no_model', code
     if code in ('12153', '401'):
         return 'auth', code
-    if code in ('6004', '6020', '429'):
+    if code in ('6004', '6020', '14003', '429'):
         return 'rate', code
     if code in ('402', '14018'):
         return 'credit', code
@@ -2727,13 +2818,15 @@ async def probe_model(auth: dict, model: str) -> dict:
     「该账号没有这个模型」——账号本身没问题，不计入错误。
     """
     started = time.time()
-    ok, message = await probe_account(auth, model)
-    status, code = classify_probe_result(ok, message)
+    wait_info: dict = {}
+    ok, message = await probe_account(auth, model, wait_info=wait_info)
+    status, code = ('rate', '14003') if wait_info else classify_probe_result(ok, message)
     return {
         'status': status,
         'code': code,
         'message': message,
         'latency_ms': int((time.time() - started) * 1000),
+        **wait_info,
     }
 
 
@@ -2752,7 +2845,7 @@ def _is_channel_check(code: object, raw: str) -> bool:
 
 def _error_fields(error: dict, fallback: object = None) -> tuple[object, str]:
     """读取实际业务码。OpenAI 错误的 message 还可能嵌着一层 {code,msg}。"""
-    code = error.get('code', fallback)
+    code = upstreamerrors.chat_code(error, fallback)
     message = str(error.get('msg') or error.get('message') or '')
     if message.lstrip().startswith('{'):
         try:
@@ -2760,7 +2853,7 @@ def _error_fields(error: dict, fallback: object = None) -> tuple[object, str]:
         except (ValueError, RecursionError):
             nested = None
         if isinstance(nested, dict):
-            code = nested.get('code', code)
+            code = upstreamerrors.chat_code(nested, code)
             message = str(nested.get('msg') or nested.get('message') or message)
     return code, message
 
@@ -2772,7 +2865,7 @@ def _parse_error_body(raw: str, status: int) -> tuple[int | str, str]:
         if isinstance(env, dict):
             err = env.get('error')
             code, message = _error_fields(err if isinstance(err, dict) else env,
-                                          env.get('code', status))
+                                          upstreamerrors.chat_code(env, status))
             return code if isinstance(code, (int, str)) else status, message
     except Exception:  # noqa: BLE001
         pass
@@ -3271,37 +3364,27 @@ def aggregate_chat_sse(
     usage: dict = {}
     valid_frames = 0
 
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line.startswith('data:'):
-            continue
-        payload = line[5:].strip()
-        if not payload:
-            continue
-        if payload == '[DONE]':
+    events = streamdecode.SSEEvents()
+    for raw_line in text.split('\n'):
+        parsed = events.line(raw_line)
+        if events.overflow:
+            return None, {'code': 'upstream_stream_error', 'message': '上游数据流事件超限', 'partial': True}
+        if events.done:
             break
-        try:
-            event = json.loads(payload)
-        except ValueError:
+        if not parsed:
             continue
-        if not isinstance(event, dict):
-            continue
-
-        if event.get('error') and not event.get('choices'):
-            err = event['error']
+        event, payload = parsed
+        if upstreamerrors.chat_failure(event):
+            err = event.get('error')
+            code = upstreamerrors.chat_code(event)
             if isinstance(err, dict):
-                code, msg = _error_fields(err)
+                code, msg = _error_fields(err, code)
                 msg = msg or str(err)
-                partial = bool(content_parts or reasoning_parts or tool_by_idx)
-                return None, {'code': code, 'message': msg, 'raw': payload,
-                              'partial': partial}
-            return None, {'code': None, 'message': str(err), 'raw': payload,
-                          'partial': bool(content_parts or reasoning_parts or tool_by_idx)}
-
-        if event.get('code') not in (None, 0, 200) and not event.get('choices'):
+            else:
+                msg = str(err or event.get('msg') or event.get('message') or payload)
             return None, {
-                'code': event.get('code'),
-                'message': str(event.get('msg') or event.get('message') or payload),
+                'code': code,
+                'message': msg,
                 'raw': payload,
                 # 已经产出过内容/工具调用的流再报错：不能换号重试，否则同一请求
                 # 会在两个账号上各生成一次，客户端只收到后者（双计费）。

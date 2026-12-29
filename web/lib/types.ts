@@ -30,10 +30,7 @@ export interface Account {
   /**
    * 账号级「不参与定时任务」（issue #437）：写在上游 auth 文件顶层 `skip_tasks`。
    *
-   * true = 账号**仍在号池里、照常参与转发**，但上游调度器的签到 / 保活 / 旅行 /
-   * 活跃 / 开学季 / 夜猫子等任务逐号跳过它。与「临时停用」不同：后者会把账号
-   * 摘出池子、连转发一起停掉。企业账号不支持签到（400/10001），用这个开关既
-   * 不退池、也不再让任务白打上游。
+   * true = 自动签到和成长活动跳过该账号，不更改其转发和令牌续期设置。
    */
   skip_tasks?: boolean;
   /** 该令牌签发的总时长（秒）；后端从 JWT 解出，解不出为 null */
@@ -120,6 +117,10 @@ export interface Account {
    * 加载它」。混为一谈会把正常账号误报成文件损坏（实测确认过这个误报）。
    */
   poolUnknown?: boolean;
+  /** 两端给出的最近一次续期时间不同，本轮不能合并会话状态。 */
+  poolSessionMismatch?: boolean;
+  /** 同一分组多个文件共用 UID，只能按文件版本归属实时余额。 */
+  requireCreditRevision?: boolean;
   /** 已知上游不会加载该文件时的原因（空 = 未发现明显问题） */
   invalid_reason?: string;
   /** panel_disabled 仅表示改名停用导致未入池，不是登录态失效。 */
@@ -175,7 +176,7 @@ export interface AccountsResponse {
   accounts: Account[];
   /** 已从上游同步到运行时状态的账号数 */
   pool_synced?: number;
-  /** 上游是否可达 */
+  /** 已取得完整的上游账号名单，个别账号仍可能在等待会话同步。 */
   pool_available?: boolean;
   /** 是否由面板直接管理同址分组的独立账号池。 */
   local_group_pool?: boolean;
@@ -307,6 +308,8 @@ export interface SingleAccountSlot {
 export interface UpstreamStatus {
   ambiguous_uids?: string[];
   connected: boolean;
+  /** #623 展示固定类别，不直接回显上游错误文本。 */
+  status_error?: 'unauthorized' | 'not_found' | 'unreachable' | 'timeout' | 'unavailable' | 'invalid_response' | 'incomplete';
   /** 仅配套上游提供。加载失败时本轮保留上一份规则。 */
   prompt_reload?: boolean;
   prompt_reload_error?: boolean;
@@ -329,6 +332,8 @@ export interface UpstreamStatus {
     cn: SingleAccountSlot;
     global: SingleAccountSlot;
   };
+  /** 每版已固定的接单账号数，包含等待恢复的名额。limit 是保留的配置值。 */
+  active_accounts?: {limit: number; cn: number; global: number};
   redis_mode?: string;
   sticky_sessions?: number;
   error?: string;
@@ -359,7 +364,7 @@ export interface ProxyRoute {
   /** 绑了 ≥3 台时的风控提示（同一个出口 IP 上的号容易被上游按 IP 聚类） */
   shared_warning?: boolean;
   /** 上次测试的结果（面板里记着） */
-  probe?: {ok: boolean; ms: number; at: number; exit_ip?: string; error?: string} | null;
+  probe?: ProxyProbe | null;
 }
 
 export interface RouteAccount {
@@ -386,6 +391,7 @@ export interface RouteBindingsResponse {
 }
 
 export interface ProxyRouteList {
+  probe_daily?: boolean;
   routes: ProxyRoute[];
   default: string;
   schemes: string[];
@@ -397,10 +403,15 @@ export interface ProxyRouteList {
 export interface ProxyProbe {
   ok: boolean;
   ms: number;
+  /** 上一次保存的检测时间（Unix 秒）。全局出口的即时检测不写历史。 */
+  at?: number;
   exit_ip?: string;
+  country?: string;
+  city?: string;
+  org?: string;
   exit_info?: string;
   error?: string;
-  /** 失败时的可行动提示（协议/端口/认证/规则），原始 error 仍保留 */
+  /** 失败时的处理建议（协议 / 端口 / 认证 / 规则） */
   hint?: string;
 }
 
@@ -816,6 +827,8 @@ export interface CreatedApiToken extends ApiToken {
 export interface RequestLog {
   id: number;
   ts: number;
+  /** 请求发生时日志记录的版本。旧接口未返回时不拿当前页面版本补填。 */
+  realm?: 'cn' | 'global';
   key_id: number | null;
   key_name: string | null;
   ip: string;
@@ -1447,6 +1460,8 @@ export interface UpdateStatus {
   ok: boolean | null;
   /** 文件已就位，服务仍待重启。旧版更新器不返回此字段。 */
   restart_required?: boolean;
+  /** 管理端已更新，网关未完成重建或标识未同步。 */
+  upstream_pending?: boolean;
   version_mismatch?: boolean;
   step: string;
   logs: UpdateLogLine[];
