@@ -5,6 +5,7 @@ import asyncio
 import base64
 from collections import deque
 import datetime
+import hashlib
 import ipaddress
 import json
 import logging
@@ -16,16 +17,23 @@ import ssl
 import tempfile
 import time
 from pathlib import Path
+from stat import S_ISREG
 from urllib.parse import quote
 
 from .. import config
 from ..custom import task_gate
-from .filelock import file_lock, upstream_config_lock
+from .creditreserve import (
+    CREDIT_RESERVE_CONFLICT, CreditReserveConflict, conflicted_uids, load_account_json,
+    validate_credit_reserve,
+)
+from .filelock import account_mutation_lock, upstream_config_lock
 from . import realm as _realm
 from .errtext import err_text
-from .realm import realm_of, supports_checkin
+from .realm import supports_checkin
+from .upstreamerrors import AUTH_REASONS
 
 logger = logging.getLogger(__name__)
+_AUTH_BY_REASON = {reason: kind for kind, reason in AUTH_REASONS.items()}
 
 
 def _safe_file(filename: str, auth_dir: Path | None = None) -> Path:
@@ -66,16 +74,45 @@ def _read_account_json(path: Path) -> dict:
     """坏文件只影响自身，不能让整组列表或续期巡检中断。"""
     if path.is_symlink():
         raise ValueError('账号文件不能是符号链接')
-    raw = json.loads(path.read_text(encoding='utf-8'))
+    if not S_ISREG(path.stat().st_mode):
+        raise ValueError('账号必须是普通文件')
+    raw = load_account_json(path.read_text(encoding='utf-8'))
     if not isinstance(raw, dict) or any(
         raw.get(key) is not None and not isinstance(raw[key], dict) for key in ('account', 'auth')
     ):
         raise ValueError('账号文件格式异常')
+    native = _realm.stored_realm(raw)
+    if raw.get('_stored_realm', native) != native:
+        raise ValueError('账号版本声明冲突')
     return raw
 
 
 def read_account_file(filename: str, auth_dir: Path | None = None) -> dict:
     return _read_account_json(_safe_file(filename, auth_dir))
+
+
+def _account_exists(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    if not S_ISREG(info.st_mode):
+        raise ValueError('账号路径必须是普通文件，不能是符号链接')
+    return True
+
+
+def _account_edit_lock(path: Path):
+    # 不给不存在的账号创建持久锁。加锁后仍须重新读取，不能使用锁前的快照。
+    if not _account_exists(path):
+        raise FileNotFoundError('账号文件不存在')
+    return account_mutation_lock(path)
+
+
+def _account_edit_identity(raw: dict) -> tuple[str, str, str]:
+    account = raw.get('account') or {}
+    uid = str(account.get('uid') or raw.get('uid') or '').strip()
+    enterprise = account.get('enterpriseId') or raw.get('enterpriseId') or raw.get('enterprise_id') or ''
+    return uid, str(enterprise), _realm.stored_realm(raw)
 
 
 def account_expiry(value: object) -> int:
@@ -86,6 +123,8 @@ def account_expiry(value: object) -> int:
         exp = int(value or 0)
     except (TypeError, ValueError, OverflowError):
         return 0
+    if exp >= 10**12:
+        exp //= 1000
     return exp if 0 < exp <= 253402300799 else 0  # 9999-12-31 23:59:59 UTC
 
 
@@ -94,19 +133,14 @@ def set_account_proxy(filename: str, proxy: str, auth_dir: Path | None = None) -
     from .tencent import _atomic_write_json
 
     path = _safe_file(filename, auth_dir)
-    if path.is_symlink():
-        raise ValueError('账号文件不能是符号链接')
-    # 读—改—写串行（见 filelock.py）：与续期/导入并发时，后写者不会用旧快照
-    # 把先写者刚改的字段盖回去。
-    with file_lock(path):
-        raw = json.loads(path.read_text(encoding='utf-8'))
-        if not isinstance(raw, dict):
-            raise ValueError('账号文件格式异常')
+    with _account_edit_lock(path):
+        before = path.lstat()
+        raw = _read_account_json(path)
         if proxy:
             raw['proxy'] = proxy
         else:
             raw.pop('proxy', None)
-        _atomic_write_json(path, raw)
+        _atomic_write_json(path, raw, expected=before)
     return {'file': filename, 'proxy': proxy}
 
 
@@ -150,18 +184,77 @@ def set_account_weight(filename: str, weight: float,
     if value != 0 and not (WEIGHT_MIN <= value <= WEIGHT_MAX):
         raise ValueError(f'权重需在 {WEIGHT_MIN:g} 与 {WEIGHT_MAX:g} 之间（0 = 清除）')
     path = _safe_file(filename, auth_dir)
-    if path.is_symlink():
-        raise ValueError('账号文件不能是符号链接')
-    with file_lock(path):
-        raw = json.loads(path.read_text(encoding='utf-8'))
-        if not isinstance(raw, dict):
-            raise ValueError('账号文件格式异常')
+    with _account_edit_lock(path):
+        before = path.lstat()
+        raw = _read_account_json(path)
         if value == 0:
             raw.pop('weight', None)
         else:
             raw['weight'] = value
-        _atomic_write_json(path, raw)
+        _atomic_write_json(path, raw, expected=before)
     return {'file': filename, 'weight': value}
+
+
+def _check_duplicate_uid(path: Path, uid: str) -> None:
+    """同一分组不能给有活动副本的 UID 启用保护，否则另一份文件可能绕过限制。"""
+    for other in path.parent.glob('workbuddy*.json'):
+        if other == path:
+            continue
+        try:
+            raw = _read_account_json(other)
+        except (OSError, ValueError, RecursionError):
+            continue
+        acct = raw.get('account', raw) or {}
+        if str(acct.get('uid') or '').strip() == uid:
+            raise CreditReserveConflict(CREDIT_RESERVE_CONFLICT)
+
+
+def set_account_credit_reserve(filename: str, credit_reserve: object,
+                               auth_dir: Path | None = None, *, expected_uid: str | None = None) -> dict:
+    """只改顶层余额保留值。0 清除，未变化时不重写账号文件（#599）。"""
+    from .tencent import AuthFileChangedError, _atomic_write_json, _check_auth_snapshot
+
+    value = validate_credit_reserve(credit_reserve)
+    if expected_uid is not None and (not isinstance(expected_uid, str) or not expected_uid.strip()):
+        raise ValueError('expected_uid 必须是非空字符串')
+    path = _safe_file(filename, auth_dir)
+    original_identity = None
+    with _account_edit_lock(path):
+        # 老版本上游和手工脚本可能不使用共享锁，仍需在替换前复核文件快照。
+        for _ in range(3):
+            before = path.lstat()
+            if not S_ISREG(before.st_mode):
+                raise ValueError('账号必须是普通文件，不能是符号链接')
+            try:
+                raw = _read_account_json(path)
+            except (ValueError, RecursionError) as exc:
+                raise ValueError('账号文件格式异常') from exc
+            # 换令牌可以重试；同名文件已换绑到另一账号时不能把旧设置写给新用户。
+            identity = _account_edit_identity(raw)
+            uid = identity[0]
+            if ((expected_uid is not None and expected_uid != uid)
+                    or (original_identity is not None and identity != original_identity)):
+                raise AuthFileChangedError('账号文件已更换，请刷新列表后重试')
+            original_identity = identity
+            current = raw.get('credit_reserve')
+            if value:
+                if uid:
+                    _check_duplicate_uid(path, uid)
+                # true、1.0 在 Python 中都等于 1，显式保存要能修复这类手写错误。
+                changed = type(current) is not int or current != value
+                raw['credit_reserve'] = value
+            else:
+                changed = 'credit_reserve' in raw
+                raw.pop('credit_reserve', None)
+            try:
+                if changed:
+                    _atomic_write_json(path, raw, expected=before)
+                else:
+                    _check_auth_snapshot(path, before)
+            except AuthFileChangedError:
+                continue
+            return {'file': filename, 'credit_reserve': value, 'changed': changed}
+    raise AuthFileChangedError('账号文件正在被其他进程更新')
 
 
 def set_account_skip_tasks(filename: str = '', enabled: bool = True,
@@ -177,12 +270,12 @@ def set_account_skip_tasks(filename: str = '', enabled: bool = True,
     为什么写上游文件而不是本端库：任务挑选发生在上游进程里，它读的是 auth 文件；
     只存本端库的话上游根本看不到（同权重 / 出口线路的机制）。
 
-    读取—修改—原子写全程加锁（file_lock）：只动 `skip_tasks` 一个键，**其余字段
+    读取—修改—原子写全程加锁：只动 `skip_tasks` 一个键，**其余字段
     与未知键原样保留**（device_token / proxy / weight / realm 等都不能丢）。
     文件可以是 `.json` 或面板停用后的 `.json.disabled`；也可只给 uid，由
     `find_auth_file_for_uid` 找到该账号现有的那份文件。
     """
-    from .tencent import _atomic_write_json, find_auth_file_for_uid
+    from .tencent import AuthFileChangedError, _atomic_write_json, _check_auth_snapshot, find_auth_file_for_uid
 
     if not isinstance(enabled, bool):
         raise ValueError('enabled 必须是布尔值')
@@ -198,38 +291,35 @@ def set_account_skip_tasks(filename: str = '', enabled: bool = True,
         path = found
     else:
         raise ValueError('必须提供 file 或 uid')
-    if path.is_symlink():
-        raise ValueError('账号文件不能是符号链接')
-    with file_lock(path):
-        # 乐观并发：上游进程刷新令牌时会用它的 SaveAtomic 重写同一个文件。
-        # file_lock 只覆盖本进程，读—改—写之间仍可能被上游插进一次完整写入；
-        # 若我们拿旧快照直接覆盖，会把刚续期的新 accessToken 盖回旧值。
-        # 写前比较 mtime/size，变了就重读重试（窗口从「读整份文件」缩到
-        # 「stat → rename」的极短一段）。
+    original_identity = None
+    with _account_edit_lock(path):
         for _ in range(3):
-            stat = path.stat()
-            raw = json.loads(path.read_text(encoding='utf-8'))
-            if not isinstance(raw, dict):
-                raise ValueError('账号文件格式异常')
+            before = path.lstat()
+            raw = _read_account_json(path)
+            identity = _account_edit_identity(raw)
+            if ((not name and identity[0] != wanted_uid)
+                    or (original_identity is not None and identity != original_identity)):
+                raise AuthFileChangedError('账号文件已更换，请刷新列表后重试')
+            original_identity = identity
             current = raw.get('skip_tasks') is True
             changed = current != enabled
-            if not changed:
-                break
             if enabled:
                 raw['skip_tasks'] = True
             else:
                 raw.pop('skip_tasks', None)
-            now_stat = path.stat()
-            if (now_stat.st_mtime_ns, now_stat.st_size) != (stat.st_mtime_ns, stat.st_size):
-                continue        # 别的进程刚写过：重读，别用旧快照覆盖
-            _atomic_write_json(path, raw)
+            try:
+                if changed:
+                    _atomic_write_json(path, raw, expected=before)
+                else:
+                    _check_auth_snapshot(path, before)
+            except AuthFileChangedError:
+                continue
             break
         else:
-            raise ValueError('账号文件正在被频繁更新（可能正在续期），请稍后重试')
-    account = raw.get('account') if isinstance(raw.get('account'), dict) else {}
+            raise AuthFileChangedError('账号文件正在被频繁更新，请稍后重试')
     return {
         'file': path.name,
-        'uid': str((account or {}).get('uid') or ''),
+        'uid': identity[0],
         'skip_tasks': enabled,
         'changed': changed,
     }
@@ -302,17 +392,24 @@ def token_issued_at(access_token: str) -> int | None:
 # 不缓存就是一次列表请求读一次库。30 秒与其它状态缓存同量级，置位/清除的延迟
 # 对用户不可感知。
 _SESSION_DEAD_CACHE: dict = {'at': 0.0, 'set': set()}
+_RELOGIN_REASON = '登录态失效（连续被上游拒绝），请检查令牌或重新登录'
+_REALM_REASON = '账号版本不可用，请检查版本开关与账号域名'
 
 
-def _session_dead_cached() -> set[str]:
+def _session_dead_cached(auth_dir: str | Path | None = None) -> set[str]:
+    from .credits import session_dead_uids, session_scope
+    scope = session_scope(auth_dir)
     now = time.time()
-    if not 0 <= now - float(_SESSION_DEAD_CACHE['at']) <= 30:
+    if (_SESSION_DEAD_CACHE.get('scope', scope) != scope
+            or not 0 <= now - float(_SESSION_DEAD_CACHE['at']) <= 30):
         try:
-            from .credits import session_dead_uids
-            _SESSION_DEAD_CACHE['set'] = session_dead_uids()
+            dead = session_dead_uids(auth_dir)
         except Exception:  # noqa: BLE001
-            _SESSION_DEAD_CACHE['set'] = set()
-        _SESSION_DEAD_CACHE['at'] = now
+            dead = set()
+        # 空集仍可缓存。另一进程完成续期时不会触发本进程的失效通知，
+        # 有告警时下次合并须重新核验对应账号的当前凭证。
+        _SESSION_DEAD_CACHE.update(at=0.0 if dead else now, scope=scope, set=dead)
+        return dead
     return _SESSION_DEAD_CACHE['set']  # type: ignore[return-value]
 
 
@@ -323,6 +420,18 @@ def invalidate_session_dead_cache() -> None:
     刷新 Token 成功却还看到「需重登」（issue #546）。
     """
     _SESSION_DEAD_CACHE.update({'at': 0.0, 'set': set()})
+
+
+def account_revision(path: Path) -> str:
+    """只比较本次文件的元数据，避免将凭证摘要或实际文件位置交给浏览器。"""
+    try:
+        stat = path.lstat()
+    except OSError:
+        return ''
+    if not S_ISREG(stat.st_mode):
+        return ''
+    identity = (stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+    return hashlib.blake2s(str(identity).encode('ascii'), digest_size=12).hexdigest()
 
 
 def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
@@ -346,15 +455,19 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
     files += sorted(base.glob('workbuddy*.json.disabled'))
     for path in files:
         try:
+            revision = account_revision(path)
             raw = _read_account_json(path)
         except Exception:
             continue
-        acct = raw.get('account', {}) or {}
-        auth = raw.get('auth', {}) or {}
-        exp = account_expiry(auth.get('expiresAt'))
-        token = str(auth.get('accessToken') or '')
-        realm = realm_of({'realm': str(raw.get('realm') or auth.get('realm') or ''),
-                          'domain': str(auth.get('domain') or '')})
+        # 兼容上游旧版扁平账号，列表需按同一个 uid 显示该文件的保留值和池状态。
+        acct = raw.get('account', raw) or {}
+        auth = raw.get('auth', raw) or {}
+        exp = account_expiry(auth.get('expiresAt') or raw.get('expiresAt') or raw.get('expires_at'))
+        token = str(auth.get('accessToken') or raw.get('accessToken') or raw.get('access_token') or '')
+        refreshed = account_expiry(raw.get('refresh_succeeded_at'))
+        realm = _realm.stored_realm(raw)
+        unavailable = _realm.routable_realm(raw) is None
+        enterprise = acct.get('enterpriseId') or raw.get('enterpriseId') or raw.get('enterprise_id') or ''
 
         # 上游 `Parse` 明确拒绝的情形：accessToken 为空时直接返回
         # `parse_error: missing accessToken`，`LoadDir` 随即静默跳过该文件
@@ -362,11 +475,17 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
         # 显示「未加载」而不是「在线」（否则会出现面板全绿、调用却报
         # 「没有健康账号」的矛盾）。判据与上游一致：只判去空白后是否为空。
         invalid_reason = ''
-        if not str(auth.get('accessToken') or '').strip():
+        if not token.strip():
             invalid_reason = '缺少 accessToken'
+        try:
+            credit_reserve = validate_credit_reserve(raw.get('credit_reserve', 0))
+        except ValueError as exc:
+            # 坏值只影响本账号。消费准入直接校验文件值，不能使用列表展示的占位 0。
+            credit_reserve = 0
+            invalid_reason = invalid_reason or str(exc)
 
-        # 总时长：优先用 JWT 自身的 iat→exp（最权威）；JWT 解不出时退回用
-        # 文件修改时间推算。上游刷新 token 后会原子写回该文件，因此 mtime
+        # 总时长优先用 JWT 自身的 iat→exp，其次用两端写回的实际续期时间。
+        # 两者都无时才按文件修改时间推算。上游刷新 token 后会原子写回该文件，因此 mtime
         # 近似等于「最近一次写入/刷新」时刻，于是 exp - mtime ≈ 本次有效期。
         # 这比原来那种「解不出就假定 60 天」的猜测更贴近真实：一个 7 天的
         # 令牌若按 60 天算，进度条只会显示 12%，看着像快过期，属于误报。
@@ -376,22 +495,25 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
             mtime = int(path.stat().st_mtime)
         except OSError:
             mtime = 0
-        if ttl is None and exp > mtime > 0:
-            ttl = exp - mtime
-        if issued is None and 0 < mtime < exp:
-            issued = mtime
+        inferred = refreshed if 0 < refreshed <= now and refreshed < exp else mtime
+        if ttl is None and exp > inferred > 0:
+            ttl = exp - inferred
+        if issued is None and 0 < inferred < exp:
+            issued = inferred
 
         out.append(
             {
                 'file': path.name,
+                'account_revision': revision,
                 'proxy': str(raw.get('proxy') or ''),
                 # 会话名：旧版线路地址里的 `{account}` 靠它认出口 IP（界面不展示）。
                 # 旧的 proxy_pool（一个账号挂多条线路）已废弃，不再透传。
                 'proxy_session': str(raw.get('proxy_session') or ''),
-                'uid': str(acct.get('uid', '')),
+                'uid': str(acct.get('uid') or raw.get('uid') or ''),
                 'nickname': str(acct.get('nickname') or '未命名'),
-                'enterprise_id': acct.get('enterpriseId', '') or '',
+                'enterprise_id': enterprise,
                 'expires_at': exp,
+                'refresh_succeeded_at': refreshed,
                 # expiresAt=0 is an unknown expiry, not an already expired token.
                 'is_expired': exp > 0 and now >= exp,
                 'remain_seconds': max(0, int(exp - now)),
@@ -403,11 +525,13 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
                 # 管理端据此做视图过滤与端点分派；存量文件无 realm 字段时
                 # 按 domain 回退，domain 也为空则判 cn（行为与升级前一致）
                 'realm': realm,
-                'domain': str(auth.get('domain') or ''),
+                'realm_unavailable': unavailable,
+                'domain': str(auth.get('domain') or raw.get('domain') or ''),
                 # 手写权重（issue #187）：0 = 未设置（上游按 1.0 处理）。
                 # 原样给出，不做钳制——界面要按文件里的真实值回显，
                 # 钳制与默认值只在选号时生效（上游 auth.PickWeight）。
                 'weight': _weight_of(raw),
+                'credit_reserve': credit_reserve,
                 # 账号级「只转发、不跑定时任务」（issue #437）：写在上游 auth 文件
                 # 顶层 skip_tasks。上游 scheduler 的签到/保活/旅行/活跃/开学季/夜猫
                 # 等任务逐号跳过它，但**号池选号不看这个字段**——转发照常。
@@ -417,23 +541,30 @@ def list_auth_accounts(auth_dir: Path | None = None) -> list[dict]:
                 # 2026-12-16 抓包）；企业账号（enterpriseId 非空）没有个人成长体系：
                 # 签到端点恒返回 400 code=10001「企业账号不支持该操作」（实测 2026-10-18）。
                 # 这里把企业账号置 False，面板不渲染签到按钮、定时任务也不发起请求。
-                'checkin_supported': not str(acct.get('enterpriseId') or '').strip() and supports_checkin(realm),
+                'checkin_supported': not unavailable and not str(enterprise).strip() and supports_checkin(realm),
                 'source': 'file',
                 # 已知上游不会加载该文件时的原因（空 = 没发现明显问题）。
-                # 目前只覆盖「accessToken 为空」这一条——那是上游 `Parse`
-                # 明确拒绝、且我们能在本地确定判据的情形；其余情况（例如文件
+                # 只标记上游 Parse 明确拒绝的空令牌、非法余额保留值；其余情况（例如文件
                 # 能读但我们没解析出 uid）不臆测原因，交给 in_pool 如实反映。
-                'invalid_reason': invalid_reason,
+                'invalid_reason': invalid_reason or (_REALM_REASON if unavailable else ''),
+                **({'invalid_reason_code': 'realm_unavailable'} if unavailable and not invalid_reason else {}),
                 # 本面板的「临时禁用」标记（文件名带 .disabled 后缀）。
                 # 与上游的 disabled 是两回事：那个是上游按错误分类自动禁的，
                 # 这个是运维手动停用的，解除方式也不同（见 set_account_disabled）。
                 'disabled_by_panel': path.name.endswith('.disabled'),
             }
         )
+    conflicts = conflicted_uids(out)
+    for row in out:
+        if not row['disabled_by_panel'] and row['uid'].strip() in conflicts:
+            row['credit_reserve_conflict'] = True
+            row['invalid_reason'] = CREDIT_RESERVE_CONFLICT
     return out
 
 
-def merge_pool_status(accounts: list[dict], status: dict) -> list[dict]:
+def merge_pool_status(accounts: list[dict], status: dict,
+                      auth_dir: str | Path | None = None, *,
+                      session_dead: set[str] | None = None) -> list[dict]:
     """把 /status 的运行时状态合并进账号列表（含积分余额）。
 
     credits：账号当前可花费积分余额，由上游聚合所有套餐的
@@ -451,30 +582,115 @@ def merge_pool_status(accounts: list[dict], status: dict) -> list[dict]:
     `invalid_reason` 用于我们已经能确定「上游不会加载它」的情形，把原因写出来，
     而不是让用户自己去猜文件哪里不对。
     """
-    pool: dict[str, dict] = {}
+    pool: dict[str, dict[str, dict]] = {}
+    ambiguous = (status or {}).get('ambiguous_uids')
+    conflicts = {uid for uid in ambiguous if isinstance(uid, str)} if isinstance(ambiguous, list) else set()
     for item in (status or {}).get('accounts') or []:
         if isinstance(item, dict) and item.get('uid'):
-            pool[str(item['uid'])] = item
+            uid = str(item['uid'])
+            realm = str(item.get('realm') or '').strip()
+            versions = pool.setdefault(uid, {})
+            if realm in versions:
+                conflicts.add(uid)
+            versions[realm] = item
 
-    from . import credits as balances
+    # 有些旧网关只给 UID。目录里有多个版本或企业时，不应把这条状态分给所有人。
+    owners: dict[str, set[tuple[str, str]]] = {}
+    for row in accounts:
+        owners.setdefault(row['uid'], set()).add((
+            row.get('realm') or 'cn', str(row.get('enterprise_id') or '')))
+
+    from .credits import billing_restricted, session_scope, hold_kinds
     from ..custom import billing_observation
-    dead = _session_dead_cached()
-    holds = balances.hold_kinds()
+    holds = hold_kinds(auth_dir)
     history = billing_observation.history()
+    # 要实际发送请求的批次可传刚核对过凭证代次的记录，不复用列表展示的短缓存。
+    dead = _session_dead_cached(auth_dir) if session_dead is None else session_dead
+    owner = session_scope(auth_dir)
+    inactive_auth = (status or {}).get('inactive_auth')
     for a in accounts:
-        p = pool.get(a['uid'])
-        a['in_pool'] = p is not None
         uid = a['uid']
-        kind = holds.get(uid)
-        a['needs_relogin'] = uid in dead
-        a['session_review'] = kind in ('gateway', 'legacy')
-        a['session_restricted'] = kind == 'restricted'
-        a['billing_events'] = billing_observation.recent(uid, history)
-        if a['needs_relogin'] or kind:
+        versions = pool.get(uid, {})
+        p = versions.get(a.get('realm') or 'cn')
+        if not p and len(versions) == 1 and len(owners[uid]) == 1:
+            p = versions.get('')
+        if (uid in conflicts or (versions and not p)
+                or (p and 'enterprise_id' in p
+                    and str(p.get('enterprise_id') or '') != str(a.get('enterprise_id') or ''))):
+            a.update(in_pool=False, needs_relogin=False, checkin_supported=False, credits=None,
+                     invalid_reason_code='ambiguous_identity',
+                     invalid_reason='同一账号的版本、企业或启停文件冲突，请核对分组内的重复文件')
+            for field in ('auth_status', 'manual_disabled', 'disabled', 'disabled_reason', 'cooling',
+                          'cool_reason', 'cool_remaining_sec', 'refresh_risk', 'active_credit_reserve'):
+                a.pop(field, None)
+            continue
+        if (p and 'refresh_succeeded_at' in p and 'refresh_succeeded_at' in a
+                and p['refresh_succeeded_at'] != a['refresh_succeeded_at']):
+            # 网关仍在热加载，暂时不能把上一次登录的拒绝或余额归给新凭证。
+            p = None
+        a['in_pool'] = p is not None
+        # 面板先读本地文件，上游重启后可能才读到新的开关。任一端尚未放行时都不能
+        # 使用该凭证。这里不改停用、冷却或登录失败记录，恢复时重新合并。
+        was_unavailable = a.get('realm_unavailable') is True
+        unavailable = _realm.routable_realm(a) is None or bool(p and p.get('realm_unavailable') is True)
+        a['realm_unavailable'] = unavailable
+        if a.get('invalid_reason_code') == 'realm_unavailable':
+            a.pop('invalid_reason_code')
+            if a.get('invalid_reason') == _REALM_REASON:
+                a['invalid_reason'] = ''
+        if was_unavailable and not unavailable:
+            a['checkin_supported'] = (not str(a.get('enterprise_id') or '').strip()
+                                      and supports_checkin(a.get('realm', 'cn')))
+        # 配置值与上游已加载的值分开显示。旧版上游未回报时不能猜成 0。
+        a.pop('active_credit_reserve', None)
+        if p and 'credit_reserve' in p:
+            try:
+                a['active_credit_reserve'] = validate_credit_reserve(p['credit_reserve'])
+            except ValueError:
+                pass
+        # 登录态失效（issue #490）：单独给一个布尔字段，前端据此渲染「需重登」。
+        # 不能只塞中文 invalid_reason —— 前端原来只在「未加载」分支用它，
+        # 池内账号看到的是「在线」+ 积分空白的误导组合。
+        # 上游的系统禁用与本地余额告警各自恢复。明确的账号限制不能靠重登解决。
+        if a.get('needs_relogin') and a.get('invalid_reason') == _RELOGIN_REASON:
+            a['invalid_reason'] = ''
+        a.pop('auth_status', None)
+        inactive = (inactive_auth.get(a['uid']) if not versions and a.get('disabled_by_panel')
+                    and isinstance(inactive_auth, dict) else None)
+        if isinstance(inactive, str) and inactive in AUTH_REASONS:
+            a['auth_status'] = inactive
+            a['disabled'] = inactive in ('token_revoked', 'account_restricted')
+            a['disabled_reason'] = AUTH_REASONS[inactive] if a['disabled'] else ''
+            a['credits'] = None
+        restricted = (bool(p and is_account_banned(p)) or inactive == 'account_restricted'
+                      or billing_restricted(a, auth_dir, owner=owner))
+        held = holds.get(uid) if len(owners[uid]) == 1 else None
+        restricted = restricted or held == 'restricted'
+        a['session_restricted'] = restricted
+        a['session_review'] = not restricted and held in ('legacy', 'gateway')
+        a['billing_events'] = billing_observation.recent(uid, history, auth_dir)
+        if restricted:
+            a['auth_status'] = 'account_restricted'
+            a['credits'] = None
+        elif p and (p.get('disabled') is True or p.get('cooling') is True):
+            # 独立分组可用短暂冷却表示鉴权失败。冷却到期后不能继续展示旧原因。
+            field = 'disabled_reason' if p.get('disabled') is True else 'cool_reason'
+            kind = _AUTH_BY_REASON.get(str(p.get(field) or '').strip().lower())
+            if kind:
+                a['auth_status'] = kind
+        a['needs_relogin'] = not unavailable and not restricted and len(owners[uid]) == 1 and uid in dead
+        if unavailable:
+            a['checkin_supported'] = False
             a['credits'] = None
             if not a.get('invalid_reason'):
-                a['invalid_reason'] = ('上游明确限制该账号' if a['session_restricted'] else
-                                       '登录状态待核验' if a['session_review'] else '登录态失效，请重新登录')
+                a['invalid_reason'] = _REALM_REASON
+                a['invalid_reason_code'] = 'realm_unavailable'
+        if a['session_review']:
+            a['credits'] = None
+        if a['needs_relogin']:
+            a['credits'] = None
+            if not a.get('invalid_reason'):
+                a['invalid_reason'] = _RELOGIN_REASON
         if not p:
             # 上游未返回该账号：可能刚添加尚未重载，也可能上游根本没加载成功。
             # 保持其余字段为 None（前端据此单独展示，而不是当成「在线」）。
@@ -491,7 +707,9 @@ def merge_pool_status(accounts: list[dict], status: dict) -> list[dict]:
             continue
         credits = p.get('credits')
         # 登录态失效时上游那份 credits 也是旧快照，不能覆盖掉上面刚置的空值。
-        if not a['needs_relogin'] and not kind:
+        if a.get('auth_status') or unavailable or a['session_review']:
+            a['credits'] = None
+        elif not a['needs_relogin']:
             a['credits'] = int(credits) if isinstance(credits, (int, float)) else None
         a['cooling'] = bool(p.get('cooling'))
         # 冷却剩余秒数：上游状态机给的是权威值（可能是它解析出的「上游重置时刻」，
@@ -550,20 +768,79 @@ def merge_pool_status(accounts: list[dict], status: dict) -> list[dict]:
     return accounts
 
 
-def delete_auth_account(filename: str, auth_dir: Path | None = None) -> bool:
-    target = _safe_file(filename, auth_dir)
-    if target.exists():
-        target.unlink()
-        return True
-    return False
-
-
 # 「临时禁用」的文件名标记：加在 `.json` 之后，于是**不再匹配上游的
 # `workbuddy*.json` glob**，上游重启后就不会加载它——这是不修改上游代码
 # 就能真正停用某个账号的唯一办法（见 set_account_disabled 的说明）。
 DISABLED_SUFFIX = '.disabled'
 # 兼容旧引用（本文件内部原先叫 _DISABLED_SUFFIX）
 _DISABLED_SUFFIX = DISABLED_SUFFIX
+
+
+def _account_paths(filename: str, directory: Path) -> tuple[Path, Path]:
+    target = _safe_file(filename, directory)
+    active = target.with_name(target.name.removesuffix(DISABLED_SUFFIX))
+    return active, active.with_name(active.name + DISABLED_SUFFIX)
+
+
+def _account_metadata(path: Path) -> dict:
+    # 损坏的凭证也允许管理员移走或删除。读不出 uid 时不清理别的账号的缓存。
+    try:
+        return _read_account_json(path)
+    except (ValueError, OSError, RecursionError):
+        return {}
+
+
+def delete_auth_account_uid(filename: str, auth_dir: Path | None = None) -> str | None:
+    """只删除指定形态，返回被删账号的 uid。文件不存在返回 None，坏文件返回空串。"""
+    target = _safe_file(filename, auth_dir)
+    # 不为不存在的账号创建持久锁文件。加锁后必须重新核对文件和归属。
+    if not _account_exists(target):
+        return None
+    with account_mutation_lock(target):
+        if not _account_exists(target):
+            return None
+        raw = _account_metadata(target)
+        uid = str((raw.get('account') or {}).get('uid') or raw.get('uid') or '')
+        target.unlink()
+        return uid
+
+
+def delete_auth_account(filename: str, auth_dir: Path | None = None) -> bool:
+    return delete_auth_account_uid(filename, auth_dir) is not None
+
+
+def move_auth_account(filename: str, src_dir: Path, dst_dir: Path, *, expected_uid: str | None = None) -> tuple[str, dict]:
+    """在两个目录的续期锁内选择实际形态并移动，目标的两种文件名均不能覆盖。"""
+    sources = _account_paths(filename, src_dir)
+    targets = _account_paths(filename, dst_dir)
+    if not any(_account_exists(path) for path in sources):
+        raise FileNotFoundError('账号文件不存在')
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    if src_dir.samefile(dst_dir):
+        raise FileExistsError('两个分组使用同一账号目录，无需移动')
+    with account_mutation_lock(*sources, *targets):
+        present = [path for path in sources if _account_exists(path)]
+        if not present:
+            raise FileNotFoundError('账号文件不存在')
+        if len(present) > 1:
+            raise FileExistsError('同名的启用和停用文件同时存在，请先核对账号文件')
+        for path in targets:
+            if os.path.lexists(path):
+                raise FileExistsError(f'目标分组里已有同名文件 {path.name}，请先核对，避免覆盖凭据')
+        source = present[0]
+        from ..custom import shared_pool
+        from .tencent import find_auth_file_for_uid
+        row = _account_metadata(source)
+        moving = str((row.get('account') or {}).get('uid') or row.get('uid') or '')
+        if expected_uid is not None and moving != expected_uid:
+            raise FileExistsError('账号已变更，请刷新后重试')
+        if peers := shared_pool.peers(dst_dir):
+            if not moving or any(find_auth_file_for_uid(moving, path)
+                                 for path in (dst_dir, *peers) if path != src_dir):
+                raise FileExistsError('共享池已有该账号或无法确认身份')
+        destination = dst_dir / source.name
+        shutil.move(str(source), str(destination))
+        return destination.name, _account_metadata(destination)
 
 
 def read_account_file_any(filename: str, auth_dir: Path | None = None) -> dict:
@@ -625,25 +902,19 @@ def set_account_disabled(filename: str, disabled: bool,
     · 只接受 `workbuddy*.json(.disabled)` 形态（走 `_safe_file` 的校验）；
     · 文件不存在时报错，避免「禁用成功」的假象。
     """
-    base_dir = auth_dir or config.AUTH_DIR
-    target = _safe_file(filename, base_dir)
-    # 规范化成「原始账号名」与「禁用名」两种形态
-    base = target.name[:-len(_DISABLED_SUFFIX)] if target.name.endswith(_DISABLED_SUFFIX) else target.name
-    base_path = _safe_file(base, base_dir)
-    disabled_path = base_dir / (base + _DISABLED_SUFFIX)
+    base_path, disabled_path = _account_paths(filename, auth_dir or config.AUTH_DIR)
+    if not (_account_exists(base_path) or _account_exists(disabled_path)):
+        raise ValueError(f'账号文件不存在：{base_path.name}')
 
     # 与令牌续期等写入者共用锁。若两种文件同时存在，保留两份并提示人工核对。
-    with file_lock(base_path), file_lock(disabled_path):
-        for path in (base_path, disabled_path):
-            if path.is_symlink() or (path.exists() and not path.is_file()):
-                raise ValueError('账号路径必须是普通文件')
+    with account_mutation_lock(base_path, disabled_path):
         source, destination = (base_path, disabled_path) if disabled else (disabled_path, base_path)
-        if destination.exists():
-            if source.exists():
+        if _account_exists(destination):
+            if _account_exists(source):
                 raise ValueError('同名的启用和停用文件同时存在，请先核对账号文件')
             return {'file': destination.name, 'disabled': disabled, 'changed': False}
-        if not source.exists():
-            raise ValueError(f'账号文件不存在：{base}')
+        if not _account_exists(source):
+            raise ValueError(f'账号文件不存在：{base_path.name}')
         source.rename(destination)
         return {'file': destination.name, 'disabled': disabled, 'changed': True}
 
@@ -738,7 +1009,9 @@ async def _admin_account_call(uid: str, action: str, *, reason: str = '',
     if not uid:
         return False, 'uid 为空', 'error', {}
     base = (base_url or config.WB2API_BASE).rstrip('/')
-    url = f'{base}/admin/accounts/{uid}/{action}'
+    if uid in ('.', '..') or any(c in uid for c in ('/', '\\', '\x00')):
+        return False, '账号 uid 格式无效', 'error', {}
+    url = f'{base}/admin/accounts/{quote(uid, safe="")}/{action}'
     body: dict = payload if payload is not None else ({'reason': reason} if (action == 'disable' and reason) else {})
     try:
         async with config.http_client(10, connect=3) as client:
@@ -824,7 +1097,9 @@ def is_account_banned(account: dict) -> bool:
     reason = str(account.get('disabled_reason') or '')
     if account.get('disabled') is not True or re.search(r'11128|11-128|channel check|渠道校验', reason, re.I):
         return False
-    return bool(re.search(r'账号存在异常行为|已被限制使用', reason) or (
+    return bool(reason.strip().lower() == AUTH_REASONS['account_restricted']
+                or re.search(r'账号存在异常行为|已被限制使用|账[号户]访问受限|安全策略限制.{0,32}无法访问', reason)
+                or (
         re.search(r'\b11140\b', reason) and re.search(r'request illegal|account banned', reason, re.I)))
 
 
@@ -858,26 +1133,46 @@ async def revive_account(uid: str, *, base_url: str | None = None,
         return False, '账号 uid 不能为空', 'error'
     # 换令牌不能解除腾讯侧风控；自动重登与手动启用均不得重新投放已封禁账号。
     status = await get_status(base_url=base_url, api_key=api_key)
-    account = next((a for a in status.get('accounts') or [] if str(a.get('uid') or '') == uid), None)
+    account = next((a for a in status.get('accounts') or []
+                    if isinstance(a, dict) and str(a.get('uid') or '') == uid), None)
     if not status.get('connected') or account is None:
         return False, '无法确认账号封禁状态，未解除系统禁用，请稍后重试', 'error'
     if is_account_banned(account):
-        return False, '账号被封禁：上游限制使用，重新登录不能解除限制；如需申诉请向腾讯提交反馈', 'banned'
+        return False, '上游限制该账号访问，重新登录无法解除限制。请在官方客户端核实或申诉。', 'banned'
+    if account.get('disabled') is True:
+        reason = str(account.get('disabled_reason') or '').strip().lower()
+        if reason not in _AUTH_BY_REASON:
+            return False, '禁用原因与登录凭证无明确关联，已保留原状态。请先核实上游账号状态。', 'error'
+    elif account.get('disabled') is not False:
+        return False, '无法确认上游账号状态，未执行恢复', 'error'
+    elif not _login_sync_required(account):
+        return True, '该账号未被系统禁用', 'ok'
     ok, msg, code, payload = await _admin_account_call(
-        uid, 'revive', base_url=base_url, api_key=api_key)
+        uid, 'revive', payload={'scope': 'session'}, base_url=base_url, api_key=api_key)
     if not ok:
+        if msg == '上游返回 409':
+            return False, '上游账号状态已变化或新凭证尚未加载，请稍后核实账号状态。', code
         return False, msg, code
     if payload.get('disabled') is True:
         # 上游回了 200 但禁用位还在：这不该发生（除非它改了语义），如实报出来，
         # 不能像以前那样无条件回一句「已启用」——那正是用户被误导的来源。
         return False, '上游已接受请求，但账号仍处于禁用状态', 'error'
+    if not account['disabled']:
+        return True, '上游已核对新登录', 'ok'
     return True, ('已解除系统禁用' if payload.get('changed') else '该账号未被系统禁用'), 'ok'
 
 
+def _login_sync_required(account: dict) -> bool:
+    """支持按会话同步时，健康的旧登录也要重读，防止轮询窗口内的旧返回。"""
+    count = account.get('auth_failures')
+    return account.get('session_sync') is True or (type(count) is int and count > 0)
+
+
 async def account_disabled(uid: str, *, base_url: str | None = None,
-                           api_key: str | None = None) -> bool | None:
+                           api_key: str | None = None, check_login: bool = False) -> bool | None:
     """从 `/status` 读某账号当前的**系统自动禁用**位。
 
+    已验证的新登录需要复核凭证，并清除未达禁用阈值的连续失败。仅同步前传 check_login。
     返回 True/False；读不到（上游不可达、uid 不在池里）返回 None。
     用它做「enable 之后到底有没有真的回到池子」的最终判据：admin 端点的回显
     在旧版本上可能没有 `disabled` 字段，而 `/status` 一直是有的。
@@ -890,8 +1185,8 @@ async def account_disabled(uid: str, *, base_url: str | None = None,
     except Exception:  # noqa: BLE001
         return None
     for a in st.get('accounts') or []:
-        if str(a.get('uid') or '') == uid:
-            return bool(a.get('disabled'))
+        if isinstance(a, dict) and str(a.get('uid') or '') == uid:
+            return bool(a.get('disabled')) or (check_login and _login_sync_required(a))
     return None
 
 
@@ -910,8 +1205,14 @@ def upstream_state_file() -> Path:
         raise ValueError(f'读取上游配置失败：{exc}') from exc
     if not isinstance(cfg, dict):
         raise ValueError('上游配置不是 JSON 对象')
-    raw = str(cfg.get('state_file') or 'data/state.json').strip()
-    path = Path(raw).expanduser()
+    # Go 的默认值只用于未配置的情况。显式空串会关闭持久化，不能去改旧的默认文件。
+    raw = cfg.get('state_file', 'data/state.json')
+    if config.WB2API_MODE == 'native':
+        # 原生启停脚本继承面板环境，Go 的 applyEnv 优先使用非空的 WB2A_STATE_FILE。
+        raw = os.environ.get('WB2A_STATE_FILE') or raw
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError('上游 state_file 为空或无效，请先配置可写的状态文件')
+    path = Path(raw)
     if not path.is_absolute():
         path = config.UPSTREAM_DIR / path
     return path.resolve()
@@ -984,6 +1285,28 @@ def _cooling_until(value: object) -> datetime.datetime | None:
     return parsed
 
 
+def _read_cooling_state() -> tuple[Path, dict]:
+    """只读上游生成的快照。缺失或格式异常时不能猜测账号状态或新建空池。"""
+    path = upstream_state_file()
+    try:
+        state = json.loads(path.read_text(encoding='utf-8'))
+    except FileNotFoundError as exc:
+        raise ValueError(
+            f'未找到上游状态文件：{path}。请同步升级面板和上游，确认账号已加载，'
+            '上游数据目录可写且与面板共享。'
+        ) from exc
+    except OSError as exc:
+        raise ValueError(f'读取上游状态文件失败（{path}）：{exc}') from exc
+    except ValueError as exc:
+        raise ValueError(f'上游状态文件不是合法 JSON（{path}）：{exc}') from exc
+    accounts = state.get('accounts') if isinstance(state, dict) else None
+    if not isinstance(accounts, dict):
+        raise ValueError(f'上游状态文件缺少 accounts 对象（{path}）')
+    if any(not isinstance(account, dict) for account in accounts.values()):
+        raise ValueError(f'上游状态文件中的账号格式错误（{path}）')
+    return path, state
+
+
 def clear_account_cooling_state(uid: str) -> dict:
     """清除一个账号在 state.json 中的冷却、熔断、降权与模型级限流。
 
@@ -993,17 +1316,9 @@ def clear_account_cooling_state(uid: str) -> dict:
     uid = str(uid or '').strip()
     if not uid:
         raise ValueError('uid 为空')
-    path = upstream_state_file()
-    try:
-        state = json.loads(path.read_text(encoding='utf-8'))
-    except FileNotFoundError as exc:
-        raise ValueError(f'未找到上游状态文件：{path}') from exc
-    except Exception as exc:  # noqa: BLE001
-        raise ValueError(f'上游状态文件不是合法 JSON（{path}）：{exc}') from exc
-    accounts = state.get('accounts') if isinstance(state, dict) else None
-    if not isinstance(accounts, dict):
-        raise ValueError(f'上游状态文件缺少 accounts 对象（{path}）')
-    if uid not in accounts or not isinstance(accounts.get(uid), dict):
+    path, state = _read_cooling_state()
+    accounts = state['accounts']
+    if uid not in accounts:
         # 尚未进入 state.json 的账号本来就没有持久化冷却状态，无需修改文件
         return {'uid': uid, 'state_file': str(path), 'backup': '', 'before': {}}
 
@@ -1054,25 +1369,14 @@ def set_account_cooling_state(
 ) -> dict:
     """设定一个账号在 state.json 中的冷却截止时间与原因。
 
-    只修改 target uid 对应条目，`disabled` / `manual_disabled` / 凭证 / 积分
-    等正交状态保持不变。调用方必须先停止上游，否则周期 Flush 会覆盖本改动。
+    只改目标账号，为冷却加手动停用保护，同时保留原有停用、凭证和积分。
+    调用方必须先停止上游，否则周期 Flush 会覆盖本改动。
     """
     uid = str(uid or '').strip()
     if not uid:
         raise ValueError('uid 为空')
-    path = upstream_state_file()
-    try:
-        state = json.loads(path.read_text(encoding='utf-8'))
-    except FileNotFoundError as exc:
-        raise ValueError(f'未找到上游状态文件：{path}') from exc
-    except Exception as exc:  # noqa: BLE001
-        raise ValueError(f'上游状态文件不是合法 JSON（{path}）：{exc}') from exc
-    accounts = state.get('accounts') if isinstance(state, dict) else None
-    if not isinstance(state, dict):
-        state = {'accounts': {}}
-    accounts = state.setdefault('accounts', {})
-    if not isinstance(accounts, dict):
-        accounts = state['accounts'] = {}
+    path, state = _read_cooling_state()
+    accounts = state['accounts']
 
     # 保留一份最近一次强制设置前的快照，便于人工回退。
     if task_gate.full_pause(accounts.get(uid) or {}):
@@ -1080,19 +1384,8 @@ def set_account_cooling_state(
     backup = path.with_name(path.name + '.force-cooling.bak')
     shutil.copy2(path, backup)
 
-    # 若账号尚未存在于 state.json 中（如新添加或刚启用尚未触发 Flush 的账号），
-    # 自动初始化默认结构，避免报错拒绝
-    account = accounts.setdefault(uid, {
-        'credits': 0,
-        'disabled': False,
-        'manual_disabled': False,
-        'until': '0001-01-01T00:00:00Z',
-        'cool_kind': 0,
-        'soft_streak': 0,
-        'session_dead_fails': 0,
-        'consecutive_fails': 0,
-        'credits_expiring': 0,
-    })
+    # 新账号可能尚未进入已有快照。只写本次冷却字段，避免代填积分和禁用状态。
+    account = accounts.setdefault(uid, {})
     before = {
         'until': account.get('until'),
         'reason': account.get('reason'),
@@ -1100,17 +1393,17 @@ def set_account_cooling_state(
     }
     account['until'] = until
     account['cool_kind'] = 0  # 0 = CoolHard (hard_credit)，保证全冷却兜底时也不会被选中
-    account['reason'] = str(reason or '手动设置冷却').strip()
+    reason = str(reason or '手动设置冷却').strip()
+    if not account.get('disabled'):
+        account['reason'] = reason
     account['soft_streak'] = 0
     # 防护：上游 stock workbuddy2api 的定期签到（ReenableIfCredits）在查得余额大于 0 时
     # 会调用 reviveCoolingLocked() 重置 until。为防止账号在签到后被自动解冻并消耗积分，
     # 同步置位 manual_disabled（上游对其承诺：签到解冻绝不解除手动停用，选号完全排除，任务照常）。
-    account['manual_disabled'] = True
-    # 前缀 + 到期时间：既让 clear/force_clear 能识别这是冷却留下的状态位，
-    # 也让到期清理不必依赖 until 之外的隐含约定。永久冷却的 until 是 2099，
-    # 清理任务不会碰它。
-    account['manual_reason'] = _manual_cooling_reason(
-        str(account['until']), account['reason'])
+    # 只接管本功能设置的手动停用，避免解冻或到期时顺带解除原有的人工停用。
+    if not account.get('manual_disabled') or _is_manual_cooling_reason(account.get('manual_reason')):
+        account['manual_disabled'] = True
+        account['manual_reason'] = _manual_cooling_reason(str(until), reason)
 
     _atomic_write_json(path, state)
     return {
@@ -1119,7 +1412,7 @@ def set_account_cooling_state(
         'backup': str(backup),
         'before': before,
         'until': until,
-        'reason': account['reason'],
+        'reason': reason,
     }
 
 
@@ -1352,6 +1645,13 @@ async def force_set_account_cooling(
     if not uid:
         return False, 'uid 为空', {}
 
+    # 原生 Windows 停服会强制结束进程。先确认能读到有效快照，避免白白中断服务。
+    # 停服后仍需重新读取，防止预检与停服之间新落盘的账号状态丢失。
+    try:
+        await asyncio.to_thread(_read_cooling_state)
+    except Exception as exc:  # noqa: BLE001
+        return False, f'设定冷却失败：{exc}', {}
+
     stopped, stop_message = await _set_upstream_running(False)
     if not stopped:
         return False, f'停止上游失败：{stop_message}', {}
@@ -1360,7 +1660,9 @@ async def force_set_account_cooling(
         changed = set_account_cooling_state(uid, until, reason)
     except Exception as exc:  # noqa: BLE001
         # 修改失败也必须尽力把上游拉回来，不能让它停在 maintenance 状态。
-        await _set_upstream_running(True)
+        started, start_message = await _set_upstream_running(True)
+        if not started:
+            return False, f'设定冷却失败：{exc}。启动上游也失败：{start_message}', {}
         return False, f'设定冷却失败：{exc}', {}
 
     started, start_message = await _set_upstream_running(True)
@@ -1376,7 +1678,14 @@ async def force_set_account_cooling(
     )
     if account is None:
         return False, '状态已设定且上游已启动，但账号尚未进入账号池', changed
-    if not account.get('cooling') and not account.get('manual_disabled'):
+    # 旧有停用、熔断或其他时限的冷却都不能证明这次操作已生效。签到可能清空
+    # until，但本功能写入的手动停用标记仍保留请求的到期时间。
+    expected = _cooling_until(until)
+    marker = _MANUAL_COOLING_RE.match(str(account.get('manual_reason') or ''))
+    if expected is None or not (
+        (account.get('cooling') and _cooling_until(account.get('until')) == expected)
+        or (account.get('manual_disabled') and marker and _cooling_until(marker.group(1)) == expected)
+    ):
         return False, '上游已重启，但冷却状态未生效（可能已过截止时间）', changed
 
     return True, '已强制设定冷却状态，上游已重启生效', changed
@@ -1933,7 +2242,59 @@ def _mask(v: str) -> str:
     return v[:6] + '*' * max(0, len(v) - 10) + v[-4:] if len(v) > 12 else '******'
 
 
-def load_upstream_config() -> dict:
+class _DuplicateKeys(dict):
+    """普通 JSON 对象仍用 dict，只给含同名键的对象保留歧义信息。"""
+
+    def __init__(self, items: list[tuple[str, object]]) -> None:
+        super().__init__()
+        self.duplicates = set()
+        for key, value in items:
+            if key in self:
+                self.duplicates.add(key)
+            self[key] = value
+
+
+def _config_object(items: list[tuple[str, object]]) -> dict:
+    obj = dict(items)
+    return obj if len(obj) == len(items) else _DuplicateKeys(items)
+
+
+def _duplicate_prompt_keys(cfg: dict) -> bool:
+    """重写整份文件会把重复的键合并。遇到重复键时先请管理员修复。"""
+    if isinstance(cfg, _DuplicateKeys) and 'prompt' in cfg.duplicates:
+        return True
+    prompt = cfg.get('prompt')
+    if not isinstance(prompt, dict):
+        return False
+    rules = prompt.get('models')
+    return (isinstance(prompt, _DuplicateKeys) or isinstance(rules, _DuplicateKeys)
+            or (isinstance(rules, dict) and any(isinstance(r, _DuplicateKeys) for r in rules.values())))
+
+
+def _prompt_revision(prompt: dict) -> str:
+    """只比较提示词段，调度、线路等独立编辑不会触发冲突。"""
+    value = json.dumps(prompt, sort_keys=True, separators=(',', ':'))
+    return hashlib.sha256(value.encode('ascii')).hexdigest()
+
+
+def _validated_prompt(cfg: dict) -> dict:
+    """Go 接收忽略大小写的字段名。遇到歧义时隐藏整段，避免泄漏正文或覆盖原规则。"""
+    if _duplicate_prompt_keys(cfg) or any(k != 'prompt' and k.casefold() == 'prompt' for k in cfg):
+        raise ValueError('上游提示词配置存在重复键或大小写不规范，请检查配置文件')
+    prompt = cfg.get('prompt', {})
+    if not isinstance(prompt, dict):
+        raise ValueError('prompt 必须是 JSON 对象')
+    fields = ('mode', 'file', 'models')
+    if any(k not in fields and k.casefold() in fields for k in prompt):
+        raise ValueError('上游提示词字段名必须小写，请检查配置文件')
+    # 仅回显面板支持的字段。手写的扩展字段保留在文件中，不下发到浏览器。
+    known = {k: prompt[k] for k in fields if k in prompt}
+    if isinstance(known.get('mode'), str) and not known['mode'].strip():
+        known['mode'] = 'passthrough'
+    return _sanitize_section('prompt', known)
+
+
+def load_upstream_config(*, include_model_prompts: bool = False) -> dict:
     """读取 workbuddy2api 的 config.json，敏感字段一律掩码。
 
     读不到时返回 available=False 并附带原因，供前端明确提示并禁止保存，
@@ -1950,7 +2311,7 @@ def load_upstream_config() -> dict:
         error = f'未找到上游配置文件 {path}'
     else:
         try:
-            loaded = json.loads(path.read_text(encoding='utf-8'))
+            loaded = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_config_object)
             if isinstance(loaded, dict):
                 cfg = loaded
             else:
@@ -1983,8 +2344,19 @@ def load_upstream_config() -> dict:
     view['reasoning_as_content'] = cfg.get('reasoning_as_content', True) is not False
     # 只放界面能编辑的那些配置段（与 save_upstream_config 的允许集合一致）
     for section in _EDITABLE_SECTIONS:
-        if section in cfg and isinstance(cfg[section], dict):
+        if section != 'prompt' and section in cfg and isinstance(cfg[section], dict):
             view[section] = cfg[section]
+    try:
+        prompt = _validated_prompt(cfg)
+    except ValueError:
+        view['prompt_invalid'] = True
+    else:
+        if include_model_prompts:
+            view['prompt_revision'] = _prompt_revision(cfg.get('prompt', {}))
+        else:
+            prompt.pop('models', None)
+        if 'prompt' in cfg:
+            view['prompt'] = prompt
 
     if 'api_key' in cfg:
         view['api_key_masked'] = _mask(str(cfg.get('api_key') or ''))
@@ -2108,12 +2480,46 @@ def _check_float(key: str, raw: object) -> float:
 _DURATION_RE = re.compile(r'^\d+\s*(s|m|h)$', re.IGNORECASE)
 
 
+def _model_prompts(raw: object) -> dict:
+    """与上游 internal/prompt.Rules.Validate 的 UTF-8 字节限制保持一致。"""
+    if not isinstance(raw, dict) or len(raw) > 256:
+        raise ValueError('prompt.models 必须是对象，最多 256 个模型')
+    rules = {}
+    total = 0
+    for model, rule in raw.items():
+        if (not isinstance(model, str) or not model or len(model.encode()) > 256
+                or re.search(r'[\s\x00-\x1f\x7f-\x9f]', model)):
+            raise ValueError('模型 ID 最多 256 字节，不能包含空白或控制字符')
+        if not isinstance(rule, dict) or rule.keys() - {'mode', 'text'}:
+            raise ValueError('模型规则仅支持 mode 和 text')
+        mode, text = rule.get('mode'), rule.get('text', '')
+        if mode not in ('passthrough', 'append', 'custom'):
+            raise ValueError('模型提示词模式无效')
+        if not isinstance(text, str) or '\x00' in text:
+            raise ValueError('提示词必须为文本')
+        if mode == 'passthrough':
+            if text:
+                raise ValueError('透传模式不接受提示词正文')
+            rules[model] = {'mode': mode}
+            continue
+        size = len(text.encode())
+        if not text.strip() or size > 65536:
+            raise ValueError('每个模型的提示词不能为空，最多 64 KiB')
+        total += size
+        if total > 1048576:
+            raise ValueError('模型提示词总大小不能超过 1 MiB')
+        rules[model] = {'mode': mode, 'text': text}
+    return rules
+
+
 def _sanitize_section(section: str, incoming: dict) -> dict:
     """校验并归一化要写入的字段，挡住会把配置写坏的非法值。
 
     前端已经做了校验，这里再做一层兜底：错的数据宁可拒绝（抛错），
     也不要写进上游配置触发容器启动失败。
     """
+    if section == 'prompt' and incoming.keys() - {'mode', 'file', 'models'}:
+        raise ValueError('提示词配置仅支持小写的 mode、file 和 models')
     out = dict(incoming)
     for key, raw in incoming.items():
         if key in _HOURS_KEYS:
@@ -2131,12 +2537,16 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
             if not _DURATION_RE.match(raw.strip()):
                 raise ValueError(f'{key} 时长格式有误，应为 30s / 10m / 2h')
             out[key] = raw.strip()
+        elif section == 'prompt' and key == 'models':
+            out[key] = _model_prompts(raw)
         elif section == 'prompt' and key == 'mode':
             # 上游对非法值是**启动报错**（cmd/server/config.go:429
             # 「prompt.mode: %q 不是合法值」），所以这里必须拦——填错就保存成功、
             # 然后上游起不来，正是本节注释里点名的最坏形态。
             # 可达路径：`POST /api/settings/upstream` 直接透传 body，不经前端表单。
-            val = str(raw or '').strip().lower()
+            if not isinstance(raw, str):
+                raise ValueError('系统提示词模式必须是字符串')
+            val = raw.strip().lower()
             if val not in ('passthrough', 'custom', 'append'):
                 raise ValueError('系统提示词模式只能是 passthrough / custom / append')
             out[key] = val
@@ -2150,8 +2560,10 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
             #   · 含换行/控制字符 —— 路径不可能有；
             #   · 超过 255 字节 —— 文件名的硬上限（用户看到的报错就是 file name too long）。
             # 长度按**字节**算：中文一个字三字节，几十个字的提示词就超了。
-            val = str(raw or '')
-            if any(ch in val for ch in ('\n', '\r', '\x00')):
+            if not isinstance(raw, str):
+                raise ValueError('提示词文件路径必须是字符串')
+            val = raw
+            if _has_control_chars(val):
                 raise ValueError(
                     '这一栏要填文件路径，不是提示词正文。正文请先写进一个文件，'
                     '再填该文件在上游容器内的路径，例如 /app/data/prompt-custom.txt'
@@ -2178,18 +2590,32 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
             if val and val != '0' and not _DURATION_RE.match(val):
                 raise ValueError('cost_explore_interval 时长格式有误，应为 30m / 1h；0 = 关停')
             out[key] = val
+        elif section == 'pool' and key.casefold() in ('single_account', 'expiring_first'):
+            # Go 对 JSON 字段名忽略大小写，不能让别名绕过布尔校验。
+            if key != key.casefold() or not isinstance(raw, bool):
+                raise ValueError(f'pool.{key.casefold()} 必须是 true 或 false，请使用小写字段名')
+            out[key] = raw
         elif section == 'pool' and key == 'cross_realm':
             val = str(raw or '').strip().lower() or 'off'
             if val not in ('off', 'merge', 'cn_first'):
                 raise ValueError('pool.cross_realm 只能是 off、merge 或 cn_first')
             out[key] = val
-        elif section == 'pool' and key == 'expiring_soon':
+        elif section == 'pool' and key.casefold() == 'expiring_soon':
             # 快过期积分窗口（上游 2026-09-14 新增）：选号时优先消耗窗口内到期的
             # 积分。语义与普通时长不同——**空串或 "0" 表示禁用分桶**，不是非法值，
             # 所以不能套上面那条「必须匹配时长格式」的规则（否则用户没法关掉）。
-            val = str(raw or '').strip()
-            if val and val != '0' and not _DURATION_RE.match(val):
-                raise ValueError('expiring_soon 时长格式有误，应为 168h / 1h；留空或 0 = 禁用')
+            if key != 'expiring_soon' or not (isinstance(raw, str) or type(raw) is int and raw == 0):
+                raise ValueError('pool.expiring_soon 需使用小写字段名和时长字符串')
+            val = str(raw).strip()
+            if val and val != '0':
+                match = re.fullmatch(r'([0-9]{1,10})\s*([smhSMH])', val)
+                if not match:
+                    raise ValueError('expiring_soon 时长格式有误，应为 168h / 1h；留空或 0 = 禁用')
+                # Go 的 time.ParseDuration 不接受大写、空格或超过 int64 纳秒的时长。
+                unit = match[2].lower()
+                if int(match[1]) * {'s': 1, 'm': 60, 'h': 3600}[unit] > 9_223_372_036:
+                    raise ValueError('expiring_soon 时长超出上游可用范围')
+                val = match[1] + unit
             out[key] = val
         elif section == 'cooldown' and key == 'credit_exhausted':
             # 积分耗尽冷却（issue #78，我们自己的上游补丁 0004）：空 = 旧行为
@@ -2306,9 +2732,24 @@ def _sanitize_section(section: str, incoming: dict) -> dict:
     return out
 
 
+class UpstreamConfigConflict(ValueError):
+    """管理员读取设置后，另一个写入者已修改同一配置。"""
+
+
+def _settings_except_watched(cfg: dict) -> str:
+    """高级编辑器会提交整段配置。比较实际变动，区分布尔值与数字。"""
+    rest = dict(cfg)
+    rest.pop('prompt', None)
+    pool = rest.get('pool', {})
+    if isinstance(pool, dict):
+        rest['pool'] = {k: v for k, v in pool.items() if k != 'single_account'
+                        and not (k == 'expiring_first' and v is False)}
+    return json.dumps(rest, sort_keys=True)
+
+
 @upstream_config_lock()
-def save_upstream_config(patch: dict) -> dict:
-    """仅允许改写 schedule / pool / cooldown / features / upstash 等非敏感段。
+def save_upstream_config(patch: dict, *, include_model_prompts: bool = False) -> dict:
+    """仅允许改写面板支持的配置段，默认不回显模型提示词。
 
     配置读不到时直接拒绝，绝不基于空 dict 生成新文件覆盖真实配置。
     """
@@ -2316,12 +2757,47 @@ def save_upstream_config(patch: dict) -> dict:
     if not path.is_file():
         raise FileNotFoundError(f'未找到上游配置文件 {path}，已取消保存')
 
+    # 进程内锁无法约束外部编辑。普通文件在原子替换前再核对一次，沿用特殊挂载的读写方式。
+    before = path.lstat()
     try:
-        cfg = json.loads(path.read_text(encoding='utf-8'))
+        cfg = json.loads(path.read_text(encoding='utf-8'), object_pairs_hook=_config_object)
     except Exception as exc:  # noqa: BLE001
         raise ValueError(f'上游配置文件解析失败，已取消保存: {exc}') from exc
     if not isinstance(cfg, dict):
         raise ValueError('上游配置文件不是合法的 JSON 对象，已取消保存')
+
+    if _duplicate_prompt_keys(cfg):
+        raise ValueError('上游提示词配置存在重复键，请先检查配置文件，已取消保存')
+    if any(k != 'prompt' and k.casefold() == 'prompt' for k in patch):
+        raise ValueError('请使用小写的 prompt 字段名')
+    if 'prompt' in patch:
+        if not isinstance(patch['prompt'], dict):
+            raise ValueError('prompt 必须是 JSON 对象')
+        _validated_prompt(cfg)
+    if 'expected_prompt_revision' in patch:
+        revision = patch['expected_prompt_revision']
+        if 'prompt' not in patch or not isinstance(revision, str) or not revision:
+            raise ValueError('expected_prompt_revision 必须是与 prompt 一起提交的非空字符串')
+        if _prompt_revision(cfg.get('prompt', {})) != revision:
+            raise UpstreamConfigConflict('提示词已被其他操作修改，请刷新页面后重新核对')
+
+    pool = patch.get('pool', {})
+    if not isinstance(pool, dict) or ('pool' in patch and not isinstance(cfg.get('pool', {}), dict)):
+        raise ValueError('pool 必须是 JSON 对象')
+    saved_pool = cfg.get('pool', {})
+    for switch, label in (('single_account', '单账号'), ('expiring_first', '临期积分优先')):
+        guard = 'expected_' + switch
+        if guard in patch:
+            expected = patch[guard]
+            if switch not in pool or not isinstance(expected, bool):
+                raise ValueError(f'{guard} 必须是与 pool.{switch} 一起提交的布尔值')
+            if saved_pool.get(switch, False) is not expected:
+                raise UpstreamConfigConflict(f'{label}设置已被其他操作修改，请刷新页面后重试')
+    for field in ('single_account', 'expiring_first', 'expiring_soon'):
+        if field in pool and any(k.casefold() == field and k != field for k in saved_pool):
+            raise ValueError(f'上游配置中的 pool.{field} 字段名必须小写，请先检查配置文件')
+    watched = 'single_account' in pool or 'prompt' in patch
+    previous = _settings_except_watched(cfg) if watched else None
 
     for field in _EDITABLE_SECTIONS:
         if field in patch and isinstance(patch[field], dict):
@@ -2340,7 +2816,7 @@ def save_upstream_config(patch: dict) -> dict:
     #
     # 只在本次 patch **确实带了 prompt 段**时校验：老配置可能正停在
     # custom + 空文件（升级前留下的），用户改签到时不该被一个他没碰的字段拦住。
-    if isinstance(patch.get('prompt'), dict):
+    if isinstance(patch.get('prompt'), dict) and patch['prompt'].keys() != {'models'}:
         prompt_cfg = cfg.get('prompt')
         if isinstance(prompt_cfg, dict):
             mode = str(prompt_cfg.get('mode') or 'passthrough').strip().lower()
@@ -2396,12 +2872,22 @@ def save_upstream_config(patch: dict) -> dict:
     # 原子写（issue：审计 2026-10-18）：直接 write_text 会先截断再写，保存的瞬间
     # 并发的网关请求可能读到半截文件（api_key / 代理线路回退为空），进程崩溃还会
     # 留下坏配置。与账号文件同一套 tmp + os.replace。
-    from .tencent import _atomic_write_json
-    _atomic_write_json(path, cfg)
+    from .tencent import AuthFileChangedError, _atomic_write_json
+    try:
+        _atomic_write_json(path, cfg, expected=before if S_ISREG(before.st_mode) else None)
+    except AuthFileChangedError as exc:
+        raise UpstreamConfigConflict('上游配置已被其他进程修改，请刷新页面后重新核对') from exc
     # 保存后立即让 realm 的配置缓存失效：否则 global.enabled / 两个 base 的改动
     # 最长要 10 秒后才生效，用户会以为没保存成功
     _realm.invalidate()
-    return load_upstream_config()
+    result = load_upstream_config(include_model_prompts=include_model_prompts)
+    # 同一把锁内核对回读结果。文件也可能被其他进程替换，不能把对方的版本当作本次回执。
+    if (include_model_prompts and 'prompt' in patch
+            and result.get('prompt_revision') != _prompt_revision(cfg['prompt'])):
+        raise UpstreamConfigConflict('未能确认本次提示词已保存，请刷新页面后重新核对')
+    if watched and previous == _settings_except_watched(cfg):
+        result['_watched_only'] = True
+    return result
 
 
 # ── Upstash 连通性检测 ───────────────────────────────────

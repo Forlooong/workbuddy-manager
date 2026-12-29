@@ -18,7 +18,12 @@ class BillingReviewTest(_IsolatedDb):
         super().setUp()
         credits.invalidate()
         self.addCleanup(credits.invalidate)
+        from pathlib import Path
+        self.enterContext(mock.patch.object(config, 'AUTH_DIR', Path(self._tmp.name)))
+        self.expiry = int(time.time()) + 86400
         self.rows = [{'uid': 'fixture'+str(i), 'file': f'workbuddy-{i}.json'} for i in range(10)]
+        for row in self.rows:
+            (config.AUTH_DIR / row['file']).write_text(json.dumps(self.read(row['file'], None)))
         self.uid = self.rows[0]['uid']
         self.calls = 0
         self.fault = 'gateway'
@@ -33,7 +38,7 @@ class BillingReviewTest(_IsolatedDb):
     def read(self, name, directory):
         k = next(a['uid'] for a in self.rows if a['file'] == name)
         return {'account': {'uid': k}, 'auth': {'accessToken': 'test-only', 'refreshToken': 'fixture', 'realm': 'cn',
-                'expiresAt': int(time.time()+86400)}}
+                'expiresAt': self.expiry}}
 
     def client(self, auth, *args, **kw):
         session = mock.AsyncMock()
@@ -88,15 +93,25 @@ class BillingReviewTest(_IsolatedDb):
 
     def test_explicit_and_temporary(self):
         self.rows = self.rows[:1]
-        for fault in ((503, {'code': 12153}), (429, {'code': 12153}),
-                      (403, {'code': 11140, 'msg': 'rate limit'}), 'network'):
-            self.fault = fault
+        now = time.time() - 4 * 61
+        with mock.patch('time.time', return_value=now) as clock:
+            for fault in ((503, {'code': 12153}), (429, {'code': 12153}),
+                          (403, {'code': 11140, 'msg': 'rate limit'}), 'network'):
+                self.fault = fault
+                before = self.calls
+                self.query(force=True, single=True)
+                self.assertEqual(self.calls, before + 1)
+                self.assertFalse(self.status()['needs_relogin'])
+                self.assertFalse(self.status().get('session_review'))
+                if fault != 'network' and fault[0] == 429:
+                    self.query(force=True, single=True)
+                    self.assertEqual(self.calls, before + 1)
+                clock.return_value += 61
+            self.fault = (401, {'code': 12153, 'msg': 'do-not-store'})
             self.query(force=True, single=True)
             self.assertFalse(self.status()['needs_relogin'])
-            self.assertFalse(self.status().get('session_review'))
-        self.fault = (401, {'code': 12153, 'msg': 'do-not-store'})
-        self.query(force=True, single=True)
-        self.query(force=True, single=True)
+            self.query(force=True, single=True)
+            self.assertEqual(self.calls, 6)
         self.assertTrue(self.status()['needs_relogin'])
         self.assertFalse(self.status()['session_review'])
         self.assertNotIn('do-not-store', str(db.get_setting('billing_diagnostics_v1')))
@@ -136,6 +151,34 @@ class BillingReviewTest(_IsolatedDb):
             self.assertEqual(json.loads(target.read_bytes()), {})
             self.assertEqual(self.status()['billing_events'][-1]['kind'], 'recovered')
 
+    def test_short_gateway_deadline_and_shared_legacy_ownership(self):
+        import hashlib
+        from server.custom import shared_pool
+        peer = config.AUTH_DIR / 'peer'
+        peer.mkdir()
+        since = time.time() - 3600
+        with (mock.patch.object(shared_pool, '_paths', return_value=(config.AUTH_DIR, peer)),
+              mock.patch.object(wb2api, 'list_auth_accounts',
+                                side_effect=lambda p: [{'uid': 'legacy'}] if p == peer else self.rows)):
+            credits._save_session_dead({'legacy': {'at': since, 'n': 2}})
+            self.assertEqual(credits.held_since(peer), {'legacy': since})
+            self.assertFalse(credits.held_since(config.AUTH_DIR))
+            now = time.time()
+            with mock.patch('time.time', return_value=now) as clock:
+                credits.note_session_failure(self.uid, config.AUTH_DIR, kind='gateway')
+                path = peer / '.shared-login-holds'
+                key = hashlib.sha256(self.uid.encode()).hexdigest()
+                self.assertEqual(json.loads(path.read_bytes())[key], int(now + 300))
+                clock.return_value += 299
+                credits.note_session_failure(self.uid, config.AUTH_DIR, kind='gateway')
+                self.assertEqual(credits.held_since(config.AUTH_DIR)[self.uid], now)
+                clock.return_value += 2
+                self.assertNotIn(self.uid, credits.held_since(config.AUTH_DIR))
+                shared_pool.sync_holds()
+                self.assertNotIn(key, json.loads(path.read_bytes()))
+                self.assertEqual(credits.held_since(peer), {'legacy': since})
+                self.assertFalse(credits.session_dead_since(all_scopes=True))
+
     def test_automatic_snapshot_throttle_and_pause(self):
         self.rows = self.rows[:1]
         self.fault = (200, {'code': 0, 'data': {'Accounts': [{'CapacityRemain': 9.5}]}})
@@ -163,7 +206,7 @@ class BillingReviewTest(_IsolatedDb):
         self.fault = 'ok'
         self.query()
         auth = accounts._auth_dict(self.read(self.rows[0]['file'], None))
-        auth.update(_credit_source='dashboard', realm='global')
+        auth.update(_credit_source='dashboard', enterprise_id='different')
         self.assertFalse(asyncio.run(credits.get_credits(auth))[3])
         self.assertEqual(self.calls, 2)
 
@@ -198,11 +241,16 @@ class BillingReviewTest(_IsolatedDb):
         self.assertTrue(self.status()['session_review'])
         self.assertEqual(self.status()['billing_events'][-1]['source'], 'renew')
         self.fault = (400, {'error': 'invalid_grant', 'message': 'do-not-store'})
-        self.assertFalse(renew_fixture()[0])
-        self.assertFalse(self.status()['needs_relogin'])
-        self.assertFalse(renew_fixture()[0])
-        self.assertTrue(self.status()['needs_relogin'])
-        self.assertEqual(self.status()['billing_events'][-1]['code'], 'invalid_grant')
+        self.assertTrue(renew_fixture()[2]['refresh_skipped'])
+        self.assertEqual(self.calls, 1)
+        with (mock.patch('time.time', return_value=time.time() + 61),
+              mock.patch.object(renew, '_refresh_clock', return_value=renew._refresh_clock() + 61)):
+            self.assertFalse(renew_fixture()[0])
+            self.assertFalse(self.status()['needs_relogin'])
+            self.assertFalse(renew_fixture()[0])
+            self.assertEqual(self.calls, 3)
+            self.assertTrue(self.status()['needs_relogin'])
+            self.assertEqual(self.status()['billing_events'][-1]['code'], 'invalid_grant')
         self.assertNotIn('do-not-store', str(db.get_setting('billing_diagnostics_v1')))
 
     def test_bounded_diagnostics_no_response_or_identifiers(self):

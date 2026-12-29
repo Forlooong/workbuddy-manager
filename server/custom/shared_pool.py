@@ -58,6 +58,18 @@ def guard(current: dict, fields: dict) -> None:
         raise ValueError('账号目录已分配给共享池')
 
 
+def legacy_owners():
+    """Resolve UID-only records only inside the explicitly paired directories."""
+    from ..services import wb2api
+    from ..services.credits import session_scope
+    owners = {}
+    for path in _paths():
+        for a in wb2api.list_auth_accounts(path):
+            uid = str(a.get('uid') or '')
+            owners[uid] = session_scope(path) if uid not in owners else None
+    return owners
+
+
 def sync_holds() -> None:
     """Publish only session alert hashes and their existing absolute deadlines."""
     import hashlib
@@ -69,8 +81,11 @@ def sync_holds() -> None:
     if not paths:
         return
     target = paths[1] / '.shared-login-holds'
-    held = {hashlib.sha256(uid.encode()).hexdigest(): int(start + credits._SESSION_DEAD_TTL)
-            for uid, start in credits.held_since().items()}
+    held = {}
+    for path in paths:
+        for uid, rec in credits._active_holds(path).items():
+            key = hashlib.sha256(uid.encode()).hexdigest()
+            held[key] = max(held.get(key, 0), int(rec['at'] + credits._hold_ttl(rec)))
     raw = json.dumps(held, sort_keys=True).encode()
     if target.is_symlink():
         raise ValueError('Invalid shared login holds path')

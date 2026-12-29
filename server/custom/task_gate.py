@@ -1,21 +1,16 @@
 """Coordinate billing work with the matching Go process. No account secrets cross this API."""
 import asyncio
 from contextvars import ContextVar
-from datetime import timezone
-from email.utils import parsedate_to_datetime
 from functools import wraps
 from hashlib import sha256
 import logging
-import math
 import re
-import time
 
 import anyio
 
 from .. import config, db
 
 REASON = 'fork:all-tasks-paused:v1'
-_MAX_WAIT = 9223372036
 _observation: ContextVar[dict | None] = ContextVar('task_observation', default=None)
 _log = logging.getLogger(__name__)
 
@@ -58,33 +53,11 @@ async def ensure_mutable(group, uid):
         raise HTTPException(409, '请先解除完全暂停')
 
 
-def limited(resp):
-    if getattr(resp, 'status_code', None) != 429:
-        return ''
-    raw = str((getattr(resp, 'headers', None) or {}).get('retry-after', '')).strip()
-    seconds = 300
-    try:
-        if re.fullmatch('[0-9]+', raw):
-            seconds = int(raw) if len(raw) <= 12 else _MAX_WAIT
-        elif raw:
-            stamp = parsedate_to_datetime(raw)
-            if stamp.tzinfo is None:
-                stamp = stamp.replace(tzinfo=timezone.utc)
-            seconds = math.ceil(stamp.timestamp() - time.time())
-    except (ValueError, TypeError, OverflowError, OSError):
-        pass
-    try:
-        body = resp.json()
-        extra = body.get('retry_after') or (body.get('retry_policy') or {}).get('retry_after')
-        if isinstance(extra, (int, float, str)) and re.fullmatch('[0-9]{1,12}', str(extra)):
-            seconds = max(seconds, int(extra))
-    except (ValueError, TypeError, AttributeError, OverflowError):
-        pass
-    wait = min(_MAX_WAIT, max(300, seconds))
+def note_limit(seconds):
+    """Use the wait parsed by upstream, retaining the task guard's five minute floor."""
     observed = _observation.get()
     if observed is not None:
-        observed['wait'] = wait
-    return f'HTTP 429，已暂停相关后台请求，请在 {wait} 秒后重试'
+        observed['wait'] = max(300, seconds or 0)
 
 
 class Unavailable(Exception):

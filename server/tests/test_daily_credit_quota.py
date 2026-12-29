@@ -160,15 +160,18 @@ class DailyCreditQuotaTest(unittest.TestCase):
 
     def pool_fixture(self):
         from server import upstreamsvc
-        groups = [{'id': i, 'auth_dir': 'mock'} for i in (1, 2)]
+        from pathlib import Path
+        groups = [{'id': i, 'auth_dir': str(i)} for i in (1, 2)]
+        self.enterContext(mock.patch.object(accounts.accountrisk, 'batch_status', return_value={}))
+        self.enterContext(mock.patch.object(upstreamsvc, 'uses_local_group_pool', return_value=False))
         self.enterContext(mock.patch.object(upstreamsvc, 'list_upstreams', return_value=groups))
-        self.enterContext(mock.patch.object(accounts, '_group', side_effect=lambda i: i))
-        self.enterContext(mock.patch.object(accounts, '_require_dir', side_effect=lambda i: i))
+        self.enterContext(mock.patch.object(accounts, '_group', side_effect=lambda i: groups[i-1]))
+        self.enterContext(mock.patch.object(accounts, '_require_dir', side_effect=lambda g: Path(g['auth_dir'])))
         files = {i: {'a': 'shared', 'b': str(i)} for i in (1, 2)}
         self.enterContext(mock.patch.object(accounts.wb2api, 'list_auth_accounts',
-            side_effect=lambda i: [{'uid': uid, 'file': name} for name, uid in files[i].items()]))
+            side_effect=lambda i: [{'uid': uid, 'file': name} for name, uid in files[int(i.name)].items()]))
         self.enterContext(mock.patch.object(accounts.wb2api, 'read_account_file',
-            side_effect=lambda name, i: {'account': {'uid': files[i][name]}}))
+            side_effect=lambda name, i: {'account': {'uid': files[int(i.name)][name]}}))
         credits = self.enterContext(mock.patch.object(accounts.creditsvc, 'get_credits',
             new_callable=mock.AsyncMock, return_value=(True, 4.25, '', True, 1, [])))
         poolbalance.invalidate()

@@ -177,10 +177,10 @@ class StreamGuard(Fixture):
             return self.client.post(path, headers=self.headers, json={
                 'stream': stream, 'model': 'glm-5.2', **PATHS[path]})
 
-    def test_protective_503_only(self):
+    def test_valid_retry_after_for_503(self):
         for path in PATHS:
             for stream in [False, True]:
-                for code, expected in [('upstream_gateway_paused', '35'), ('unrelated', None)]:
+                for code, expected in [('upstream_gateway_paused', '35'), ('unrelated', '35')]:
                     with self.subTest(path=path, stream=stream, code=code):
                         body = {'error': {'code': code, 'message': 'wait 35 seconds'}}
                         wire = Wire(json.dumps(body).encode(), 503, **{'retry-after': '35'})
@@ -212,7 +212,7 @@ class StreamGuard(Fixture):
                     if path.endswith('completions'):
                         self.assertEqual(r.content, data)
                     record = db.query_one('SELECT status,stream_outcome FROM request_logs ORDER BY id DESC')
-                    self.assertEqual(record['status'], 200)
+                    self.assertEqual(record['status'], 502 if b'"error"' in data else 200)
                     self.assertEqual(record['stream_outcome'], outcome)
                     self.assertEqual(self.pending(), 0)
                     self.assertEqual(wire.calls, 1)
@@ -320,7 +320,7 @@ class TaskGuard(Fixture):
         self.enterContext(mock.patch.object(accounts, '_load', return_value=self.raw))
         self.enterContext(mock.patch.object(accounts.wb2api, 'read_account_file', return_value=self.raw))
         self.enterContext(mock.patch.object(accounts.wb2api, 'list_auth_accounts', return_value=[
-            {'uid': self.uid, 'file': 'fixture.json'}]))
+            {'uid': self.uid, 'file': 'workbuddy-fixture.json'}]))
         self.enterContext(mock.patch.object(accounts.wb2api, 'get_status', return_value={'connected': True, 'accounts': []}))
         self.wire = Wire(b'private payload', 429, **{'retry-after': '45000'})
         self.local = self.enterContext(mock.patch.object(config, 'http_client', return_value=self.wire))
@@ -338,25 +338,30 @@ class TaskGuard(Fixture):
             return self.state
 
         self.gate = self.enterContext(mock.patch.object(task_gate, 'exchange', side_effect=exchange))
+        self.enterContext(mock.patch.object(tencent.checkinstatus, '_cache', {}))
         credits.invalidate(self.uid)
         self.addCleanup(credits.invalidate, self.uid)
 
     def test_manual_batch_login_personal_and_enterprise_429(self):
-        self.enterContext(mock.patch.object(tencent, 'poll_login', return_value={
-            'status': 'ready', 'uid': self.uid, 'access_token': 'fixture', 'realm': 'cn'}))
-        self.enterContext(mock.patch.object(accounts, '_finish_and_revive', return_value={'status': 'ready'}))
-        self.enterContext(mock.patch.object(accounts, '_provisioned_states', {}))
-        asyncio.run(accounts.account_checkin('fixture.json'))
+        self.assertEqual(asyncio.run(accounts.account_checkin('workbuddy-fixture.json'))['code'], 429)
         asyncio.run(accounts.checkin_all())
-        asyncio.run(accounts.auth_poll('fixture-state'))
-        asyncio.run(accounts.account_credits('fixture.json', force=True))
+        self.assertEqual(self.wire.calls, 1)  # batch sees the cached status
+        self.assertEqual(asyncio.run(accounts.auth_poll('fixture-state')), {'status': 'invalid'})
+        self.assertEqual(self.wire.calls, 1)
+        self.assertEqual([x['op'] for x in self.feedback], ['checkin', 'finish'] * 2)
+        self.assertEqual(self.feedback[1]['result'], 'limited')
+        self.assertEqual(self.feedback[1]['wait'], 45000)
+        self.assertNotEqual(self.feedback[3]['result'], 'success')
+        self.feedback.clear()
+
+        asyncio.run(accounts.account_credits('workbuddy-fixture.json', force=True))
         asyncio.run(accounts.query_account_credits(None, force=True))
+        self.assertEqual(self.wire.calls, 2)  # manual refresh also respects the wait
         asyncio.run(tencent.fetch_credits(dict(self.auth, enterprise_id='fixture')))
-        self.assertEqual(self.wire.calls, 6)
-        self.assertEqual(len(self.feedback), 12)
-        self.assertEqual([x['op'] for x in self.feedback[::2]], ['checkin']*3 + ['balance']*3)
+        self.assertEqual(self.wire.calls, 3)
+        self.assertEqual([x['op'] for x in self.feedback], ['balance', 'finish'] * 2)
         for x in self.feedback[1::2]:
-            self.assertEqual((x['op'], x['result'], x['wait']), ('finish', 'limited', 45000))
+            self.assertEqual((x['result'], x['wait']), ('limited', 45000))
         self.assertNotIn('private payload', repr(self.feedback))
         self.assertNotIn('access_token', repr(self.feedback))
 
@@ -373,8 +378,8 @@ class TaskGuard(Fixture):
 
     def test_wait_done_and_coordinator_failure_block_without_dispatch(self):
         self.state = {'wait': 333}
-        self.assertEqual(asyncio.run(accounts.account_checkin('fixture.json'))['code'], 429)
-        self.assertIn('333', asyncio.run(accounts.account_credits('fixture.json', True))['message'])
+        self.assertEqual(asyncio.run(accounts.account_checkin('workbuddy-fixture.json'))['code'], 429)
+        self.assertIn('333', asyncio.run(accounts.account_credits('workbuddy-fixture.json', True))['message'])
         self.state = {'done': True}
         self.assertEqual(asyncio.run(tencent.checkin(self.auth))[0], 10001)
         self.gate.side_effect = task_gate.Unavailable()
@@ -384,26 +389,30 @@ class TaskGuard(Fixture):
     def test_full_pause_survives_status_outage_and_cannot_be_cleared_by_legacy_action(self):
         body = {'uid': self.uid, 'paused': True}
         with mock.patch.object(security, 'audit'):
-            asyncio.run(accounts.account_full_pause('fixture.json', body))
+            asyncio.run(accounts.account_full_pause('workbuddy-fixture.json', body))
             self.assertTrue(task_gate.paused(self.directory, self.uid))
             self.assertTrue(accountrisk.paused_cached(self.uid, self.directory))
-            self.assertFalse(asyncio.run(accounts.account_checkin('fixture.json'))['ok'])
-            self.assertFalse(asyncio.run(accounts.account_credits('fixture.json', True))['ok'])
+            self.assertFalse(asyncio.run(accounts.account_checkin('workbuddy-fixture.json'))['ok'])
+            self.assertFalse(asyncio.run(accounts.account_credits('workbuddy-fixture.json', True))['ok'])
             self.assertFalse(asyncio.run(tencent.refresh_token(dict(self.auth, refresh_token='fixture')))[0])
             self.assertFalse(asyncio.run(tencent.refresh_token(dict(
                 self.auth, refresh_token='fixture', _risk_cached=True)))[0])
             self.assertEqual(self.wire.calls, 0)
             with mock.patch.object(accounts.wb2api, 'read_account_file_any', return_value=self.raw):
                 with self.assertRaises(HTTPException):
-                    asyncio.run(accounts.account_set_disabled('fixture.json', {'disabled': False}))
-            asyncio.run(accounts.account_full_pause('fixture.json', dict(body, paused=False)))
+                    asyncio.run(accounts.account_set_disabled('workbuddy-fixture.json', {'disabled': False}))
+            asyncio.run(accounts.account_full_pause('workbuddy-fixture.json', dict(body, paused=False)))
         self.assertFalse(task_gate.paused(self.directory, self.uid))
         self.assertFalse(accounts._checkin_block_reason({'manual_disabled': True}, single=True))
         self.assertTrue(accounts._checkin_block_reason(
             {'manual_disabled': True, 'manual_reason': task_gate.REASON}, single=True))
-        self.wire.status_code = 200
-        self.wire.text = '{"code":0}'
-        self.assertEqual(asyncio.run(tencent.checkin(self.auth))[0], 0)
+        replies = [httpx.Response(200, json={'code': 0, 'data': {'active': True, 'today_checked_in': False}}),
+                   httpx.Response(200, json={'code': 0})]
+        with mock.patch.object(self.wire, 'post', side_effect=replies) as post:
+            self.assertEqual(asyncio.run(tencent.checkin(self.auth))[0], 0)
+            self.assertEqual(post.await_count, 2)
+            self.assertIn('checkin-activity-status', post.await_args_list[0].args[0])
+            self.assertIn('daily-checkin', post.await_args_list[1].args[0])
         self.assertEqual(self.feedback[-1]['result'], 'success')
 
     def test_pause_protects_cooling_state_and_moves(self):
@@ -416,7 +425,7 @@ class TaskGuard(Fixture):
                 mock.patch.object(wb, 'upstream_state_file', return_value=state), \
                 mock.patch.object(wb, '_set_upstream_running') as stop:
             with self.assertRaises(HTTPException):
-                asyncio.run(accounts.account_force_cooling('fixture.json', {'duration_seconds': 120}))
+                asyncio.run(accounts.account_force_cooling('workbuddy-fixture.json', {'duration_seconds': 120}))
             stop.assert_not_called()
             with self.assertRaises(ValueError):
                 wb.set_account_cooling_state(self.uid, '2099-01-01T00:00:00+00:00')
@@ -498,7 +507,7 @@ class SharedPoolTest(Fixture):
             self.assertTrue(listing['shared_pool'] and listing['full_pause_supported'])
             self.assertFalse(listing['local_group_pool'])
             self.assertEqual([a['uid'] for a in listing['accounts'] if a['in_pool']], [uid])
-        self.assertEqual(balance._local_members(str(self.a), 'cn'), {'one', 'two'})
+        self.assertEqual(set(balance._local_members(str(self.a), 'cn')), {'one', 'two'})
         with mock.patch.object(balance, '_pool_cache', {}):
             self.assertEqual(asyncio.run(balance._pool_credits(self.key, 'cn')), 3)
         [(group, reason)] = creditqueue._groups()
@@ -535,14 +544,14 @@ class SharedPoolTest(Fixture):
         import hashlib
         shared_pool.initialize()
         f = self.b / '.shared-login-holds'
-        credits.note_session_failure('two')
+        credits.note_session_failure('two', self.b)
         self.assertEqual(json.loads(f.read_bytes()), {})
-        credits.note_session_failure('two')
+        credits.note_session_failure('two', self.b)
         self.assertEqual(list(json.loads(f.read_bytes())), [hashlib.sha256(b'two').hexdigest()])
         self.status['accounts'][1].update(disabled=True, disabled_reason='manager:needs_relogin')
         row = asyncio.run(accounts.list_accounts(self.gid, {}))['accounts'][0]
         self.assertTrue(row['needs_relogin'] and not row['disabled'])
-        credits.clear_session_dead('two')
+        credits.clear_session_dead('two', self.b)
         self.assertEqual(json.loads(f.read_bytes()), {})
         self.env['WB_SHARED_GROUP_ID'] = '999'
         with self.assertRaises(ValueError):
