@@ -41,15 +41,9 @@ import logging
 import time
 import uuid
 
-<<<<<<< HEAD
+import httpx
 from fastapi import APIRouter, Depends, Request
 from ..custom import credit_hold, stream_result
-||||||| 9b6c8f0
-from fastapi import APIRouter, Request
-=======
-import httpx
-from fastapi import APIRouter, Request
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .. import config, keysvc, upstreamsvc
@@ -1976,16 +1970,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
         diagnostic = gateway._upstream_diagnostic(exc, upstream)
         await stream_result.close(client)
         latency = int((time.time() - started) * 1000)
-<<<<<<< HEAD
         gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, True, stream_outcome=stream_result.exception_result(exc),
-                        account_expected=gateway._account_expected_after_error(exc), protocol='responses')
-||||||| 9b6c8f0
-        gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, True,
-                        account_expected=gateway._account_expected_after_error(exc), protocol='responses')
-=======
-        gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, True,
                         account_expected=backfill and gateway._account_expected_after_error(exc), protocol='responses')
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
         return _failed(gateway._UPSTREAM_UNAVAILABLE, 502)
 
 
@@ -2081,19 +2067,11 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                     observed.frame(obj)
 
                     # 上游可能**中途**回 error 帧（形如 {"error":{...}}，无 choices）
-<<<<<<< HEAD
-                    err_obj = obj.get('error')
-                    if isinstance(err_obj, dict) and not obj.get('choices'):
-                        if isinstance(obj.get('usage'), dict):
-                            translator.usage.update(obj['usage'])
-||||||| 9b6c8f0
-                    err_obj = obj.get('error')
-                    if isinstance(err_obj, dict) and not obj.get('choices'):
-=======
                     err_obj = gateway._stream_event_error(obj)
                     if err_obj:
                         stream_error = err_obj
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
+                        if isinstance(obj.get('usage'), dict):
+                            translator.usage.update(obj['usage'])
                         msg = err_obj.get('message')
                         error_text = str(msg if msg else err_obj)[:500]
                         # 带上上游的 gateway_hint（可执行建议）。收尾时以
@@ -2136,16 +2114,13 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
                 for event in translator.finish(None, force=True):
                     client_stream.feed(event.decode('utf-8', 'ignore'))
                     yield event
-<<<<<<< HEAD
+        except (httpx.HTTPError, OSError) as exc:
+            observed.failure = stream_result.exception_result(exc)
+            error_text = '上游响应读取失败'
+            raise
         except Exception as exc:
             observed.failure = stream_result.exception_result(exc)
             raise
-||||||| 9b6c8f0
-=======
-        except (httpx.HTTPError, OSError):
-            error_text = '上游响应读取失败'
-            raise
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
         except (asyncio.CancelledError, GeneratorExit):
             # 客户端断开：Starlette 取消响应任务（CancelledError），或流被提前
             # aclose（GeneratorExit）。都不是上游故障，而是客户端先走了。

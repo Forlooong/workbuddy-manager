@@ -1015,7 +1015,7 @@ async def _account_paused(acct: dict) -> bool:
     与 `tencent._risk_checked_client` 同一语义：被预警暂停的账号不向腾讯发请求。
     这里在直连前显式检查，避免绕开 `_account_http_client` 的暂停闸门。
     """
-    if str(acct.get('uid')) in creditsvc.held_since():
+    if str(acct.get('uid')) in creditsvc.held_since(acct.get('_risk_auth_dir')):
         return True
     directory = str(acct.get('_risk_auth_dir') or '').strip()
     if not directory:
@@ -1046,36 +1046,11 @@ async def _try_refresh_account_token(acct: dict) -> bool:
         if (not current or current['realm'] != acct['realm']
                 or grouppin.identity(current) != grouppin.identity(acct)):
             return False
-<<<<<<< HEAD
-        if not tencent.same_credentials(raw, acct):
-            if not current['access_token'] or current['access_token'] == acct['access_token']:
-                return False
-            if 0 < current['expires_at'] <= time.time() or await _account_paused(current):
-                return False
-            acct.update(current)
-            return True
-
-        if str(current['uid']) in creditsvc.held_since():
-            return False
-        current['_renew_source'] = 'group'
-        ok, _msg, fields = await renew.refresh_and_save(path.name, path.parent, current)
-||||||| 9b6c8f0
-        if not tencent.same_credentials(raw, acct):
-            if not current['access_token'] or current['access_token'] == acct['access_token']:
-                return False
-            if 0 < current['expires_at'] <= time.time() or await _account_paused(current):
-                return False
-            acct.update(current)
-            return True
-
-        ok, _msg, fields = await renew.refresh_and_save(path.name, path.parent, current)
-=======
         if not tencent.same_refresh_snapshot(raw, acct) and await _account_paused(current):
             return False
         # 必须把请求开始时的版本交给续期锁复核。直接交最新文件会把并行进程刚
         # 换发的凭据再提交一次，直接复用则可能采纳从备份还原的旧凭据。
-        ok, message, fields = await renew.refresh_and_save(path.name, path.parent, acct)
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
+        ok, message, fields = await renew.refresh_and_save(path.name, path.parent, dict(acct, _renew_source="group"))
         if ok:
             acct.update(fields)
         elif fields.get('refresh_busy'):

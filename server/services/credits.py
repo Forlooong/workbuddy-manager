@@ -19,15 +19,9 @@ import asyncio
 import datetime
 import hashlib
 import json
-<<<<<<< HEAD
-import math
-import hashlib
-||||||| 9b6c8f0
-=======
 import logging
 import math
 import os
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 import re
 import sqlite3
 import time
@@ -38,27 +32,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
 
-<<<<<<< HEAD
-from .. import db
-from ..custom import billing_observation, task_gate
-from . import tencent
-||||||| 9b6c8f0
-from .. import db
-from . import tencent
-=======
 from .. import config, db, upstreamsvc
+from ..custom import billing_observation, shared_pool, task_gate
 from . import accountcache, realm, tencent, upstreamerrors
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 
 # 同一 UID 可在不同分组使用个人和企业账单。凭证变化仅清除本目录的余额。
 # 到期列表跟着积分一起缓存：两者出自同一次账单请求，分开放会出现「余额是刚查的、
 # 到期时间还是上一分钟那次查询的」这种自相矛盾的展示。
-<<<<<<< HEAD
-_cache: dict[str, tuple[float, bool, int | float | None, str, list[dict]]] = {}
-_cache_scope: dict[str, str] = {}
-||||||| 9b6c8f0
-_cache: dict[str, tuple[float, bool, int | float | None, str, list[dict]]] = {}
-=======
 class _CacheEntry(NamedTuple):
     at: float
     ok: bool
@@ -72,7 +52,6 @@ class _CacheEntry(NamedTuple):
 
 
 _cache: dict[str, dict[str, _CacheEntry]] = {}
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 TTL_SECONDS = 60
 
 
@@ -291,14 +270,8 @@ def _package_balances(packages: list[list[int]]) -> dict[int, int]:
 
 
 def record_balance(uid: str, nickname: str, credits: int | float | None,
-<<<<<<< HEAD
-                   expiries: list[dict] | None = None, *, scope: str = '') -> int | None:
-||||||| 9b6c8f0
-                   expiries: list[dict] | None = None) -> int | None:
-=======
                    expiries: list[dict] | None = None, *, scope: str | None = None,
-                   owner: str | None = None) -> int | None:
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
+                   owner: str | None = None, credential: bytes = b'') -> int | None:
     """记录一次余额；写一条积分获取流水并返回本次入账额度。
 
     收入判据（issue #393）优先用**积分包出现**而不是余额净增：签到发 100、同一天
@@ -344,17 +317,13 @@ def record_balance(uid: str, nickname: str, credits: int | float | None,
         prev_packages = None
     previous_observation = prev_raw.get('observation_id', prev_raw.get('at', 0)) if isinstance(prev_raw, dict) else 0
     entry = {'credits': value, 'at': now, 'observation_id': uuid.uuid4().hex}
-<<<<<<< HEAD
-    if scope:
-        entry['scope'] = scope
-        entry['amount'] = credits
-||||||| 9b6c8f0
-=======
     if scope:
         entry['billing_scope'] = scope
     if owner:
         entry['session_scope'] = owner
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
+    if credential:
+        entry['credential'] = hashlib.sha256(credential).hexdigest()
+        entry['amount'] = credits
     if packages is not None:
         entry['packages'] = packages
     snap[uid] = entry
@@ -412,7 +381,9 @@ def record_balance(uid: str, nickname: str, credits: int | float | None,
     return income or None
 
 
-# Preserve absolute alert deadlines. Unclassified legacy counts keep their holds.
+# 旧记录沿用原截止时间。普通网关拒绝只临时暂停，不算明确的会话拒绝。
+# 两次独立、同一代凭证的明确拒绝才提示重登。本地过期、限流或网络异常不计。
+_AUTO_TTL = 300
 _SESSION_DEAD_KEY = 'credits_session_dead'
 _SESSION_DEAD_TTL = 7 * 86400
 _SESSION_DEAD_MIN_FAILS = 2
@@ -455,52 +426,42 @@ def _read_session_dead() -> dict | None:
         return None
     out: dict = {}
     default = session_scope()
+    previous = None
     for k, v in raw.items():
-        # 旧版仅存 UID，无法反查当时是哪一组。只在默认目录承接，绝不复制到各组。
+        # 旧记录没有目录。仅在明确共享且唯一匹配时跟随成员，绝不复制到各组。
         key = str(k)
-        if not re.match(r'^[0-9a-f]{64}:', key):
-            key = f'{default}:{key}'
+        legacy = not re.match(r'^[0-9a-f]{64}:', key)
+        if legacy:
+            if previous is None:
+                previous = shared_pool.legacy_owners()
+            key = f'{previous.get(key) or default}:{key}'
+            if key in raw:
+                continue
         if isinstance(v, dict):
             try:
-<<<<<<< HEAD
-                out[str(k)] = {'n': int(v.get('n') or 0),
-                               'at': float(v.get('at') or 0),
-                               'kind': v.get('kind') if v.get('kind') in
-                               ('gateway', 'restricted', 'session') else 'legacy',
-                               'confirmations': int(v.get('confirmations') == 1)}
-||||||| 9b6c8f0
-                out[str(k)] = {'n': int(v.get('n') or 0),
-                               'at': float(v.get('at') or 0)}
-=======
                 out[key] = {'n': int(v.get('n') or 0),
                             'at': float(v.get('at') or 0)}
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
             except (TypeError, ValueError, OverflowError):
                 continue
+            kind = v.get('kind')
+            if kind in ('gateway', 'restricted', 'legacy') or (legacy and kind != 'session'):
+                out[key]['kind'] = kind if kind in ('gateway', 'restricted') else 'legacy'
+                if v.get('confirmations') == 1:
+                    out[key]['confirmations'] = 1
+                if kind == 'gateway' and v.get('temporary') is True:
+                    out[key]['temporary'] = True
             session = v.get('session')
             if isinstance(session, str) and re.fullmatch(r'[0-9a-f]{64}:[0-9a-f]{64}', session):
                 out[key]['session'] = session
         else:
             # 兼容旧形态（uid -> 时间戳）：当作已置位 1 次。
             try:
-<<<<<<< HEAD
-                out[str(k)] = {'n': _SESSION_DEAD_MIN_FAILS, 'at': float(v), 'kind': 'legacy'}
-||||||| 9b6c8f0
-                out[str(k)] = {'n': _SESSION_DEAD_MIN_FAILS, 'at': float(v)}
-=======
-                out[key] = {'n': _SESSION_DEAD_MIN_FAILS, 'at': float(v)}
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
+                out[key] = {'n': _SESSION_DEAD_MIN_FAILS, 'at': float(v), 'kind': 'legacy'}
             except (TypeError, ValueError, OverflowError):
                 continue
     return out
 
 
-<<<<<<< HEAD
-def active_marks() -> dict:
-||||||| 9b6c8f0
-def session_dead_since() -> dict[str, float]:
-    """已确认且未过期的账号及本次首次确认时间。持续失败不重复触发通知。"""
-=======
 def _file_key(filename: str) -> str:
     # 启停只是原地改名。设置表也不能留下可能包含账号信息的文件名。
     return hashlib.sha256(os.fsencode(os.path.normcase(filename.removesuffix('.disabled')))).hexdigest()
@@ -547,33 +508,9 @@ def _current_sessions(records: dict, auth_dir: str | Path | None, all_scopes: bo
     return matched
 
 
-def session_dead_since(auth_dir: str | Path | None = None, *, all_scopes: bool = False) -> dict[str, float]:
-    """本目录确认失效的 UID 与首次确认时间。跨组提醒保留分组前缀以独立去重。"""
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
+def _active_holds(auth_dir=None, *, all_scopes=False, confirmed=False) -> dict[str, dict]:
+    """当前目录仍生效的保护记录。跨组提醒只取已确认记录。"""
     now = time.time()
-<<<<<<< HEAD
-    return {uid: rec for uid, rec in _session_dead_raw().items()
-            if rec['at'] > 0 and 0 <= now - rec['at'] <= _SESSION_DEAD_TTL}
-
-
-def held_since() -> dict[str, float]:
-    """Go holds also cover gateway reviews, account restrictions and older records."""
-    return {uid: r['at'] for uid, r in active_marks().items() if _on_hold(r)}
-
-
-def _on_hold(rec):
-    return rec['n'] >= _SESSION_DEAD_MIN_FAILS or rec['kind'] in ('gateway', 'restricted')
-
-
-def session_dead_since() -> dict[str, float]:
-    """Only confirmed session rejection is a reason to ask for a new login."""
-    return {uid: r['at'] for uid, r in active_marks().items()
-            if r['kind'] == 'session' and r['n'] >= _SESSION_DEAD_MIN_FAILS}
-||||||| 9b6c8f0
-    return {uid: rec['at'] for uid, rec in _session_dead_raw().items()
-            if rec['n'] >= _SESSION_DEAD_MIN_FAILS and rec['at'] > 0
-            and 0 <= now - rec['at'] <= _SESSION_DEAD_TTL}
-=======
     prefix = session_scope(auth_dir) + ':'
     # 企业微信跨组发送重登提醒。明确受限期间暂缓旧告警，原来的确认记录仍保留。
     muted: dict[str, str] = {}
@@ -583,51 +520,37 @@ def session_dead_since() -> dict[str, float]:
                      if 0 <= now - record.at <= TTL_SECONDS}
     records = {key: rec for key, rec in _session_dead_raw().items()
                if (all_scopes or key.startswith(prefix))
+               and (not confirmed or rec.get('kind', 'session') == 'session')
                and (key not in muted or (muted[key] and rec.get('session') and muted[key] != rec['session']))
                and rec['n'] >= _SESSION_DEAD_MIN_FAILS and rec['at'] > 0
-               and 0 <= now - rec['at'] <= _SESSION_DEAD_TTL}
+               and 0 <= now - rec['at'] <= _hold_ttl(rec)}
     current = _current_sessions(records, auth_dir, all_scopes)
-    return {key.removeprefix(prefix): rec['at'] for key, rec in records.items()
+    return {key.removeprefix(prefix): rec for key, rec in records.items()
             if not rec.get('session') or (key.split(':', 1)[0], rec['session']) in current}
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 
 
-<<<<<<< HEAD
-def session_dead_uids() -> set[str]:
-    return set(session_dead_since())
-||||||| 9b6c8f0
-def session_dead_uids() -> set[str]:
-    """已置位且未过期的「登录态失效」uid 集合。"""
-    return set(session_dead_since())
-=======
+def _hold_ttl(rec):
+    # A new, ambiguous billing rejection is a short automatic pause. Older
+    # records keep their original absolute deadline, including across restarts.
+    return _AUTO_TTL if rec.get('temporary') else _SESSION_DEAD_TTL
+
+
+def hold_kinds(auth_dir=None):
+    return {uid: rec.get('kind', 'session') for uid, rec in _active_holds(auth_dir).items()}
+
+
+def held_since(auth_dir=None):
+    return {uid: rec['at'] for uid, rec in _active_holds(auth_dir).items()}
+
+
+def session_dead_since(auth_dir: str | Path | None = None, *, all_scopes: bool = False) -> dict[str, float]:
+    return {uid: rec['at'] for uid, rec in _active_holds(
+        auth_dir, all_scopes=all_scopes, confirmed=True).items()}
+
+
 def session_dead_uids(auth_dir: str | Path | None = None) -> set[str]:
     """已置位且未过期的「登录态失效」uid 集合。"""
     return set(session_dead_since(auth_dir))
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
-
-
-def hold_kinds() -> dict[str, str]:
-    return {uid: r['kind'] for uid, r in active_marks().items()
-            if _on_hold(r)}
-
-
-def _invalidate_totals():
-    from ..routers import poolbalance
-    poolbalance.invalidate()
-
-
-def _billing_scope(auth):
-    scope = str(auth.get('realm') or '') + '/' + str(auth.get('enterprise_id') or '')
-    return hashlib.sha256(scope.encode()).hexdigest()
-
-
-def _snapshot_current(uid, auth, saved):
-    # Never reuse a snapshot from another billing scope or before a local invalidation.
-    return (saved.get('scope') == _billing_scope(auth)
-            and (_snapshot_time(saved) or 0) > _invalidated.get(uid, 0))
-
-
-_invalidated: dict[str, float] = {}
 
 
 def _locally_expired(auth: dict) -> bool:
@@ -646,96 +569,66 @@ def _locally_expired(auth: dict) -> bool:
 def _save_session_dead(marks: dict) -> None:
     try:
         db.set_setting(_SESSION_DEAD_KEY, json.dumps(marks, ensure_ascii=False))
-        from ..custom import shared_pool
-        shared_pool.sync_holds()
     except Exception:  # noqa: BLE001
-        import logging
-        logging.getLogger(__name__).warning('Unable to synchronize session alerts')
-    _invalidate_totals()
+        pass
     # 标记一变，两个缓存都得立刻失效：列表侧 30 秒的 uid 集合缓存，以及
     # 账号列表本身 4 秒的响应缓存 —— 否则用户刚恢复/刚置位看到的是旧状态。
     try:
         from .wb2api import invalidate_session_dead_cache
         invalidate_session_dead_cache()
+        from ..routers import poolbalance
+        poolbalance.invalidate()
     except Exception:  # noqa: BLE001
         pass
     try:
         accountcache.clear()
     except Exception:  # noqa: BLE001
         pass
+    shared_pool.sync_holds()
 
 
-<<<<<<< HEAD
-def note_session_failure(uid: str, kind: str = 'session') -> None:
-    """Never promote a gateway incident (or a legacy count) to a verified rejection."""
-||||||| 9b6c8f0
-def note_session_failure(uid: str) -> None:
+def note_session_failure(uid: str, auth_dir: str | Path | None = None, *,
+                         session: str = '', kind: str = 'session') -> None:
     """过期后重新累计。已确认的告警保持首次置位时间，不因轮询而无限续期。"""
-=======
-def note_session_failure(uid: str, auth_dir: str | Path | None = None, *, session: str = '') -> None:
-    """过期后重新累计。已确认的告警保持首次置位时间，不因轮询而无限续期。"""
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
     if not uid:
         return
     key = f'{session_scope(auth_dir)}:{uid}'
     with db._lock:
-<<<<<<< HEAD
-        marks = _session_dead_raw()
-||||||| 9b6c8f0
-        marks = _session_dead_raw()
-        rec = marks.get(uid)
-=======
         # 读取失败不能当作空表，避免一次临时故障抹掉其它账号的确认记录。
         marks = _read_session_dead()
         if marks is None:
             return
         rec = marks.get(key)
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
         now = time.time()
-<<<<<<< HEAD
-        rec = marks.get(uid)
-        if rec and not 0 <= now - rec['at'] <= _SESSION_DEAD_TTL:
+        if rec and (not 0 <= now - rec['at'] <= _hold_ttl(rec)
+                    or (session and rec.get('session') and session != rec['session'])):
             rec = None
-        previous = rec['kind'] if rec else ''
-        held = bool(rec and _on_hold(rec))
-        if held and (previous == 'restricted' or
-                     kind == 'gateway' or
-                     previous == 'session' and kind != 'restricted'):
-||||||| 9b6c8f0
-        n = 0
-        if rec and rec['at'] > 0 and 0 <= now - rec['at'] <= _SESSION_DEAD_TTL:
-            n = max(0, rec['n'])
-        if n >= _SESSION_DEAD_MIN_FAILS:
-=======
-        n = 0
-        if (rec and rec['at'] > 0 and 0 <= now - rec['at'] <= _SESSION_DEAD_TTL
-                and (not session or not rec.get('session') or session == rec['session'])):
-            n = max(0, rec['n'])
-            session = session or rec.get('session', '')
-        if n >= _SESSION_DEAD_MIN_FAILS:
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
+        previous = rec.get('kind', 'session') if rec else ''
+        held = bool(rec and rec['n'] >= _SESSION_DEAD_MIN_FAILS)
+        if held and (previous == 'restricted' or kind == 'gateway'
+                     or (previous == 'session' and kind != 'restricted')):
             return
-<<<<<<< HEAD
         if kind == 'session':
-            n = 1 + (max(0, rec['n']) if previous == 'session' else 0)
-            if held:  # keep the existing hold while waiting for independent evidence
-                n = rec.get('confirmations', 0) + 1
-                if n < _SESSION_DEAD_MIN_FAILS:
-                    marks[uid] = dict(rec, confirmations=n)
+            if held:
+                if not rec.get('confirmations'):
+                    rec['confirmations'] = 1
+                    if session:
+                        rec['session'] = session
                     _save_session_dead(marks)
                     return
+                n = _SESSION_DEAD_MIN_FAILS
+            else:
+                n = 1 + (max(0, rec['n']) if previous == 'session' else 0)
         else:
-            # Older releases read only the count. Rollback must retain admission holds.
             n = _SESSION_DEAD_MIN_FAILS
-        marks[uid] = {'kind': kind, 'n': n, 'at': rec['at'] if held else now}
-        _cache.pop(uid, None)
-||||||| 9b6c8f0
-        marks[uid] = {'n': n + 1, 'at': now}
-=======
-        marks[key] = {'n': n + 1, 'at': now}
+        marks[key] = {'n': n, 'at': rec['at'] if held and not rec.get('temporary') else now}
+        if kind != 'session':
+            marks[key]['kind'] = kind
+            if kind == 'gateway':
+                marks[key]['temporary'] = True
+        session = session or (rec or {}).get('session', '')
         if session:
             marks[key]['session'] = session
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
         _save_session_dead(marks)
 
 
@@ -743,16 +636,6 @@ def clear_session_dead(uid: str, auth_dir: str | Path | None = None) -> None:
     """清除标记（查询 / 测活 / 刷新 / 重登成功，账号删除）。"""
     if not uid:
         return
-<<<<<<< HEAD
-    uid = str(uid)
-    _pending_checks.pop(uid, None)
-    _cache.pop(uid, None)
-    _cache_scope.pop(uid, None)
-    _invalidated[uid] = time.time()
-||||||| 9b6c8f0
-    uid = str(uid)
-    _pending_checks.pop(uid, None)
-=======
     owner = session_scope(auth_dir)
     with db._lock:
         _pending_checks.pop((owner, str(uid)), None)
@@ -761,7 +644,6 @@ def clear_session_dead(uid: str, auth_dir: str | Path | None = None) -> None:
 
 def _clear_mark(owner: str, uid: str) -> None:
     key = f'{owner}:{uid}'
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
     with db._lock:
         marks = _session_dead_raw()
         if key not in marks:
@@ -898,6 +780,26 @@ def _credit_hold(auth: dict, setting: str) -> str:
     return f'正在等待续期，请在 {wait} 秒后再查积分' if wait > 0 else ''
 
 
+def _recent_balance(uid, scope, credential):
+    """Persisted successful observation for automatic reads, scoped to one login."""
+    saved = _load_snapshot().get(uid)
+    if not isinstance(saved, dict) or saved.get('billing_scope') != scope or (
+            saved.get('credential') != hashlib.sha256(credential).hexdigest()):
+        return None
+    value = saved.get('amount')
+    now = time.time()
+    age = now - (_snapshot_time(saved) or 0)
+    if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or not 0 <= age < _AUTO_TTL:
+        return None
+    expiries = []
+    for row in saved.get('packages') or []:
+        if not isinstance(row, list) or len(row) < 2 or type(row[0]) is not int or (
+                row[0] <= now or type(row[1]) not in (int, float)):
+            return None
+        expiries.append({'at': row[0], 'amount': row[1]})
+    return True, value, '已登记快照', True, int(age), expiries
+
+
 async def get_credits(
     auth: dict,
     *,
@@ -928,56 +830,11 @@ async def _query_credits(
     if version is None:
         return unavailable
     uid = str(auth.get('uid') or '')
-<<<<<<< HEAD
-    source = auth.get('_credit_source', 'balance')
-    automatic = source in ('dashboard', 'panel', 'pool')
-    manual = source == 'verify' and force
-    if uid and source != 'balance':
-        directory = auth.get('_risk_auth_dir') or auth.get('_task_dir')
-        if directory and task_gate.paused(directory, uid):
-            return False, None, '账号已完全暂停', False, None, []
-        hold = hold_kinds().get(uid)
-        if hold and (not manual or hold == 'restricted'):
-            return False, None, '登录告警保护中，已跳过', False, None, []
-        if uid in _pending_checks:
-            return False, None, '已有查询进行中', False, None, []
-    if uid and automatic and not force:
-        latest = billing_observation.recent(uid)
-        previous = latest[-1] if latest else {}
-        if previous and previous['kind'] != 'recovered' and time.time()-previous['at'] < 300:
-            return False, None, '上次查询未完成，稍后再试', False, None, []
-        saved = _load_snapshot().get(uid)
-        if isinstance(saved, dict) and not _locally_expired(auth):
-            val, at = saved.get('amount', saved.get('credits')), _snapshot_time(saved) or 0
-            age = time.time() - at
-            if (type(val) in (int, float) and math.isfinite(val) and val >= 0
-                    and 0 <= age < 300 and at >= previous.get('at', 0)
-                    and _snapshot_current(uid, auth, saved)):
-                packages = saved.get('packages')
-                expiry = [{'at': v[0], 'amount': v[1]} for v in packages or []
-                          if isinstance(v, list) and len(v) >= 2 and type(v[0]) is int
-                          and type(v[1]) in (int, float)]
-                if all(x['at'] > time.time() for x in expiry):
-                    return True, val, '已登记快照', True, int(age), expiry
-    if uid and not force:
-        hit = cached_credits(uid) if _cache_scope.get(uid) == _billing_scope(auth) else None
-        if hit is not None and not _locally_expired(auth) and all(
-                x.get('at', 0) > time.time() for x in hit[3] if isinstance(x, dict)):
-            ok, credits, message, expiries = hit
-            return ok, credits, f'{message}（缓存）', True, cache_age(uid), expiries
-||||||| 9b6c8f0
-    if uid and not force:
-        hit = cached_credits(uid)
-        if hit is not None:
-            ok, credits, message, expiries = hit
-            return ok, credits, f'{message}（缓存）', True, cache_age(uid), expiries
-=======
     if not uid:
         ok, value, message, expiries = await tencent.fetch_credits(auth)
         if _billing_realm(auth) != version:
             return unavailable
         return ok, value, message, False, None, expiries
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 
     directory = auth.get('_risk_auth_dir') or config.AUTH_DIR
     owner = session_scope(directory)
@@ -990,104 +847,39 @@ async def _query_credits(
         return changed
     credential = session.encode() if session else _credit_identity(auth)
     request_key = scope, uid, credential
+    source = auth.get('_credit_source', 'balance')
+    managed = source != 'balance' or auth.get('_auto_credits')
+    if task_gate.paused(directory, uid):
+        return False, None, '账号已完全暂停', False, None, []
+    held = hold_kinds(directory).get(uid)
+    if managed and held == 'restricted':
+        return False, None, '查询失败 account_restricted（账号受限，已跳过）', False, None, []
+    if managed and held and not (force and source == 'verify'):
+        return False, None, '登录告警保护中，已跳过', False, None, []
+    automatic = not force and (auth.get('_auto_credits') or source in ('dashboard', 'panel', 'pool'))
+    if not force and (auth.get('_skip_credits') or (automatic and _locally_expired(auth))):
+        return False, None, '账号当前不可用，已跳过自动积分查询', False, None, []
     with db._lock:
-        if not force:
-            hit = cached_credits(uid, scope=scope, credential=credential)
-            if hit is not None:
-                ok, credits, message, expiries = hit
-                return ok, credits, f'{message}（缓存）', True, cache_age(uid, scope=scope), expiries
-            if auth.get('_skip_credits') or (auth.get('_auto_credits') and _locally_expired(auth)):
-                return False, None, '账号当前不可用，已跳过自动积分查询', False, None, []
         wait = _waits.get(request_key)
         if wait:
-            automatic = auth.get('_auto_credits') and not force
             remaining = math.ceil((wait.auto_at if automatic else wait.retry_at) - time.time())
             if remaining > 0:
                 if automatic and wait.restricted:
                     return False, None, '查询失败 account_restricted（上次查账受限，请先人工核实）', False, None, []
                 return False, None, f'账单服务暂不可用，请在 {remaining} 秒后再查积分', False, None, []
+        if not force and not _locally_expired(auth):
+            hit = cached_credits(uid, scope=scope, credential=credential)
+            if hit is not None and all(x.get('at', 0) > time.time() for x in hit[3]):
+                ok, credits, message, expiries = hit
+                return ok, credits, f'{message}（缓存）', True, cache_age(uid, scope=scope), expiries
+            if automatic and (recent := _recent_balance(uid, scope, credential)):
+                return recent
         checks = _pending_checks.setdefault(key, _Checks())
         checks.started += 1
         checks.active += 1
         checks.published = None
         ticket = checks.started
     try:
-<<<<<<< HEAD
-        with billing_observation.capture() as event:
-            ok, credits, message, expiries = await tencent.fetch_credits(auth)
-    finally:
-        current = _pending_checks.get(uid) is ticket
-        if current:
-            _pending_checks.pop(uid, None)
-    if uid and not current:
-        return False, None, '账号已更新，请刷新列表', False, None, []
-    if uid and source != 'balance' and (
-            (directory and task_gate.paused(directory, uid)) or hold_kinds().get(uid) != hold):
-        return False, None, '账号已更新，请刷新列表', False, None, []
-    if event.get('kind') and ok:
-        ok, credits, message, expiries = False, None, '上游未确认余额', []
-    if uid:
-        if ok:
-            marked = uid in active_marks()
-            if marked or billing_observation.recent(uid):
-                billing_observation.remember(uid, source, 'recovered', event, was_held=marked)
-            clear_session_dead(uid)
-        else:
-            kind = billing_observation.failure(event, message)
-            if kind in ('session', 'gateway') and _locally_expired(auth):
-                kind = 'expired'
-            if kind in ('session', 'gateway', 'restricted'):
-                note_session_failure(uid, kind)
-            # A local scheduling denial is not an upstream failure.
-            if event.get('http') or kind not in ('invalid',):
-                billing_observation.remember(uid, source, kind, event)
-        # 仅缓存成功结果：失败往往是临时网络问题，不该被缓存住
-        if ok:
-            _cache[uid] = (time.time(), ok, credits, message, expiries)
-            _cache_scope[uid] = _billing_scope(auth)
-        else:
-            _cache.pop(uid, None)
-
-    if ok and record:
-        try:
-            record_balance(uid, nickname, credits, expiries, scope=_billing_scope(auth))
-            _invalidated.pop(uid, None)
-        except Exception:  # noqa: BLE001
-            pass
-
-    return ok, credits, message, False, None, expiries
-||||||| 9b6c8f0
-        ok, credits, message, expiries = await tencent.fetch_credits(auth)
-    finally:
-        current = _pending_checks.get(uid) is ticket
-        if current:
-            _pending_checks.pop(uid, None)
-    if uid and not current:
-        return ok, credits, message, False, None, expiries
-    if uid:
-        # 登录态失效标记：明确的 401 / 12153 连续达到阈值才算数。
-        # 其他临时失败（超时 / 5xx / 代理错误）什么都不做 —— 不能把已有的
-        # 有效标记清掉，否则一次网络抖动就抹掉告警。
-        if ok:
-            clear_session_dead(uid)
-        elif _is_upstream_401(message):
-            # 本地令牌已过期时，401 是「还没刷新」的预期结果，不记「被上游作废」。
-            if not _locally_expired(auth):
-                note_session_failure(uid)
-        # 仅缓存成功结果：失败往往是临时网络问题，不该被缓存住
-        if ok:
-            _cache[uid] = (time.time(), ok, credits, message, expiries)
-        else:
-            _cache.pop(uid, None)
-
-    if ok and record:
-        try:
-            record_balance(uid, nickname, credits, expiries)
-        except Exception:  # noqa: BLE001
-            pass
-
-    return ok, credits, message, False, None, expiries
-=======
         setting = _wait_setting(*request_key) if session else ''
         if setting:
             hold = await asyncio.to_thread(_credit_hold, auth, setting)
@@ -1098,27 +890,28 @@ async def _query_credits(
                 return changed
         # 只在网络请求两端加锁。签到、导入等操作会摘掉原批次，后续请求另起一批。
         timing: dict[str, int] = {}
-        ok, credits, message, expiries = await tencent.fetch_credits(dict(auth, _credit_timing=timing))
+        with billing_observation.capture() as event:
+            ok, credits, message, expiries = await tencent.fetch_credits(dict(auth, _credit_timing=timing))
         deadline = time.time() + timing.get('retry_after', 0)
         if setting and timing:
             await asyncio.to_thread(_save_wait, setting, deadline)
         if _billing_realm(auth) != version:
             return unavailable
-        if (_credit_session(auth) != session or session_scope(directory) != owner
+        if (task_gate.paused(directory, uid) or _credit_session(auth) != session or session_scope(directory) != owner
                 or _billing_scope(auth) != scope):
             return changed
         with db._lock:
             # 乱序响应只能延长服务端明确的等待。旧会话及同会话较早的普通失败不能拦住新结果。
             current = _pending_checks.get(key) is checks and ticket == checks.started
             restricted = not ok and current and restricted_message(message)
-            if not ok and (timing or restricted or (current and auth.get('_auto_credits'))):
+            if not ok and (timing or restricted or (current and managed)):
                 now = time.time()
                 previous = _waits.get(request_key, _CreditWait())
                 if previous.auto_at <= now:
                     previous = _CreditWait()
                 retry_at = max(previous.retry_at, deadline)
                 # 政策限制不靠后台反复探测。保留手动核验，自动暂停最长与本地重登告警一致。
-                auto_at = max(previous.auto_at, retry_at, now + (_SESSION_DEAD_TTL if restricted else TTL_SECONDS))
+                auto_at = max(previous.auto_at, retry_at, now + (_SESSION_DEAD_TTL if restricted else _AUTO_TTL))
                 if request_key not in _waits and len(_waits) >= _WAIT_LIMIT:
                     for old, wait in list(_waits.items()):
                         if wait.auto_at <= now:
@@ -1139,6 +932,14 @@ async def _query_credits(
                 return False, None, '已有更新的余额查询，请稍后刷新', False, None, []
 
             if not ok:
+                kind = billing_observation.failure(event, message)
+                if restricted_message(message):
+                    kind = 'restricted'
+                elif kind == 'invalid' and _is_upstream_401(message):
+                    kind = 'session' if '12153' in message else 'gateway'
+                if kind in ('session', 'gateway') and _locally_expired(auth):
+                    kind = 'expired'
+                billing_observation.remember(uid, source, kind, event, directory=directory)
                 # 只有明确拒绝才记一次。超时、5xx、代理异常与本地已过期均不记。
                 if restricted_message(message):
                     now = time.time()
@@ -1147,14 +948,15 @@ async def _query_credits(
                             _restrictions.pop(old, None)
                     _restrictions[key] = _Restriction(now, _credit_identity(auth), auth.get('_credit_file') or '', session)
                     accountcache.clear()
-                elif _is_upstream_401(message) and not _locally_expired(auth):
-                    note_session_failure(uid, directory, session=session)
+                if kind in ('session', 'gateway', 'restricted'):
+                    note_session_failure(uid, directory, session=session, kind=kind)
                 invalidate(uid, auth_dir=directory)
             else:
                 if (prior := _waits.get(request_key)) and prior.retry_at > time.time():
                     _waits[request_key] = _CreditWait(prior.retry_at, prior.retry_at)
                 else:
                     _waits.pop(request_key, None)
+                billing_observation.remember(uid, source, 'recovered', event, was_held=bool(held), directory=directory)
                 _clear_restriction(key)
                 _clear_mark(owner, uid)
                 now = time.time()
@@ -1165,7 +967,7 @@ async def _query_credits(
                 _cache[uid] = entries
                 if record:
                     try:
-                        record_balance(uid, nickname, credits, expiries, scope=scope, owner=owner)
+                        record_balance(uid, nickname, credits, expiries, scope=scope, owner=owner, credential=credential)
                     except Exception:  # noqa: BLE001
                         pass
         return ok, credits, message, False, None, expiries
@@ -1174,7 +976,6 @@ async def _query_credits(
             checks.active -= 1
             if not checks.active and _pending_checks.get(key) is checks:
                 _pending_checks.pop(key, None)
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 
 
 def forget(uid: str, auth_dir: str | Path | None = None) -> None:
@@ -1187,25 +988,6 @@ def forget(uid: str, auth_dir: str | Path | None = None) -> None:
     if not uid:
         return
     uid = str(uid)
-<<<<<<< HEAD
-    snap = _load_snapshot()
-    if uid in snap:
-        snap.pop(uid, None)
-        _save_snapshot(snap)
-    _cache.pop(uid, None)
-    billing_observation.forget(uid)
-    # 账号已经删了，登录态失效标记也一并清掉，避免 uid 被复用时误报。
-    clear_session_dead(uid)
-    _invalidated.pop(uid, None)
-||||||| 9b6c8f0
-    snap = _load_snapshot()
-    if uid in snap:
-        snap.pop(uid, None)
-        _save_snapshot(snap)
-    _cache.pop(uid, None)
-    # 账号已经删了，登录态失效标记也一并清掉，避免 uid 被复用时误报。
-    clear_session_dead(uid)
-=======
     with db._lock:
         snap = _load_snapshot()
         previous = snap.get(uid)
@@ -1218,31 +1000,9 @@ def forget(uid: str, auth_dir: str | Path | None = None) -> None:
         _clear_restriction((session_scope(auth_dir), uid))
         # 账号已经删了，登录态失效标记也一并清掉，避免 uid 被复用时误报。
         clear_session_dead(uid, auth_dir)
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
+    billing_observation.forget(uid, auth_dir)
 
 
-<<<<<<< HEAD
-def invalidate(uid: str | None = None) -> None:
-    """清除缓存（uid 为空则全清）。签到等会改变余额的操作后调用。"""
-    _invalidate_totals()
-    if uid:
-        _invalidated[uid] = time.time()
-        _pending_checks.pop(uid, None)
-        _cache.pop(uid, None)
-        _cache_scope.pop(uid, None)
-    else:
-        _invalidated.clear()
-        _cache.clear()
-        _cache_scope.clear()
-        _pending_checks.clear()
-||||||| 9b6c8f0
-def invalidate(uid: str | None = None) -> None:
-    """清除缓存（uid 为空则全清）。签到等会改变余额的操作后调用。"""
-    if uid:
-        _cache.pop(uid, None)
-    else:
-        _cache.clear()
-=======
 def invalidate(uid: str | None = None, *, auth_dir: str | Path | None = None) -> None:
     """使目标账号已有缓存及所有在途查询同时失效，不动同 UID 的其它分组。"""
     owner = session_scope(auth_dir) if auth_dir is not None else None
@@ -1251,6 +1011,16 @@ def invalidate(uid: str | None = None, *, auth_dir: str | Path | None = None) ->
             _pending_checks.clear()
             _cache.clear()
             return
+        # 使自动读取失效，但保留余额和积分包，供下次记账计算差额。
+        snap = _load_snapshot()
+        dirty = False
+        for name in ([uid] if uid else snap):
+            row = snap.get(name)
+            if isinstance(row, dict) and (owner is None or row.get('session_scope') == owner):
+                if row.pop('credential', None) is not None:
+                    dirty = True
+        if dirty:
+            _save_snapshot(snap)
         if uid and owner is not None:
             _pending_checks.pop((owner, uid), None)
         else:
@@ -1268,7 +1038,6 @@ def invalidate(uid: str | None = None, *, auth_dir: str | Path | None = None) ->
             else:
                 _cache.pop(account, None)
 
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 
 def _snapshot_value(raw: object) -> int | None:
     """快照条目的数值。新形态是 {'credits': n, 'at': ts}；升级前存的是纯数字。"""

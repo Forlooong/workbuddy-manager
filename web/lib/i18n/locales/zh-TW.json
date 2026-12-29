@@ -444,9 +444,19 @@
     "exportConfirmDesc": "匯出的壓縮檔內是帳號授權檔，可直接在另一台面板匯入 —— 也就是說，拿到它等於拿到這些帳號。請只保存在可信的地方，用完儘快刪除。",
     "groupNoDirShort": "（未設定帳號目錄）",
     "uploadJson": "上傳 JSON",
-    "uploadAllowOverwrite": "允許覆蓋相同 UID 帳號",
+    "uploadSelect": "選擇檔案並預檢",
+    "uploadPreview": "匯入預檢",
+    "uploadCounts": "新增 {added} · 覆蓋 {updated} · 攔截 {blocked}",
+    "uploadLocalOnly": "尚未寫入或連線上游。預檢僅核對檔案及本機帳號，5 分鐘內有效。",
+    "uploadAdd": "新增",
+    "uploadUpdate": "覆蓋",
+    "uploadTrusted": "我確認這些帳號已獲授權，來源可信，且沒有其他程式同時續期。",
+    "uploadConfirm": "確認匯入 {count} 個帳號",
+    "uploadReselect": "重新選擇檔案",
+    "uploadAllowOverwrite": "僅允許以更新的同一帳號授權覆蓋原檔案",
     "uploadDone": "帳號匯入完成",
     "uploadDoneDetail": "新增 {added} 個，覆蓋 {overwritten} 個",
+    "uploadSavedPending": "檔案已儲存，部分帳號尚未同步。請重新整理帳號清單確認，無須重複匯入。",
     "uploadPartial": "部分檔案匯入失敗",
     "forceRestart": "強制重啟",
     "restartShort": "重啟",
@@ -759,11 +769,6 @@
       "recovered": "已恢復"
     },
     "badgeNeedsRelogin": "● 需重登",
-<<<<<<< HEAD
-    "badgeNeedsReloginTitle": "上游多次明確拒絕工作階段。請透過官方管道重新登入或個別核驗。"
-||||||| 9b6c8f0
-    "badgeNeedsReloginTitle": "上游連續拒絕了該帳號的積分查詢或權杖更新。請先按「重新整理 Token」，成功後會自動清除標記。若回傳 12153 或 invalid_grant，請按「重新登入」重新掃碼。網路異常或流量受限時請稍後再試。"
-=======
     "badgeRevoked": "● 權杖已撤銷",
     "sessionInvalid": "登入已失效",
     "badgeTokenExpired": "● 權杖已過期",
@@ -796,7 +801,6 @@
     "probeCreditReserveHint": "保留積分策略已略過相關探測，未傳送測試對話。帳號狀態保持不變。",
     "desktopInvalidSession": "登入狀態檔案或備份無法讀取。請檢查桌面端的檔案和權限，確認備份可用後再試。",
     "creditReserveActive": "上游已載入這個帳號的保留值。"
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
   },
   "whatsNew": {
     "title": "本次更新：v{version}",

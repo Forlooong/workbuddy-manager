@@ -84,11 +84,12 @@ class AutomaticCreditsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sent, {'cooling': 1, 'ok': 1})
         self.assertEqual((reply['total'], reply['succeeded'], reply['skipped'], reply['failed']), (2, 2, 8, []))
         self.assertEqual(reply['meta']['policy']['auth_status'], 'account_restricted')
-        self.assertIn('marked', credits.session_dead_uids())
+        self.assertEqual(credits.hold_kinds()['marked'], 'legacy')
+        self.assertNotIn('marked', credits.session_dead_uids())
         for uid in ('manual', 'marked', 'paused'):
             await self.read(True, f'workbuddy-{uid}.json')
         self.assertEqual(self.sent, {'cooling': 1, 'ok': 1, 'manual': 1, 'marked': 1})
-        self.assertNotIn('marked', credits.session_dead_uids())
+        self.assertNotIn('marked', credits.hold_kinds())
 
     async def test_one_remote_result_per_batch_and_cached_protection_when_disconnected(self):
         for uid in ('protected', 'ordinary'):
@@ -101,8 +102,11 @@ class AutomaticCreditsTest(unittest.IsolatedAsyncioTestCase):
         self.now += 61
         await self.read()
         self.assertEqual(self.status.await_count, 2)
-        self.assertEqual(self.sent, {'ordinary': 2})
+        self.assertEqual(self.sent, {'ordinary': 1})  # still within the five-minute snapshot
         self.assertTrue(accountrisk.paused_cached('protected', self.folder))
+        self.now += 240
+        await self.read()
+        self.assertEqual(self.sent['ordinary'], 2)
 
     async def test_shared_gateway_uses_own_group_status_and_skips_disabled_group(self):
         self.write('only')
@@ -132,16 +136,24 @@ class AutomaticCreditsTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(credits.session_dead_uids())
         self.now += 61
         await self.read()
+        self.assertFalse(credits.session_dead_uids())
+        self.assertEqual(self.sent, {'ok': 1, 'gone': 1, 'restricted': 1})
+        self.now += 240
+        await self.read()
         self.assertEqual(credits.session_dead_uids(), {'gone'})
-        self.now += 61
+        self.now += 301
         reply = await self.read()
         self.assertEqual(self.sent, {'ok': 3, 'gone': 2, 'restricted': 1})
         self.assertEqual(reply['meta']['restricted']['auth_status'], 'account_restricted')
         self.responses.clear()
         await self.read(True)
+        self.assertEqual(self.sent, {'ok': 4, 'gone': 2, 'restricted': 1})
+        self.assertEqual(credits.session_dead_uids(), {'gone'})
+        await self.read(True, 'workbuddy-gone.json')
         self.assertFalse(credits.session_dead_uids())
-        self.assertEqual(self.sent, {'ok': 4, 'gone': 3, 'restricted': 2})
-        self.assertFalse(credits._waits)
+        await self.read(True, 'workbuddy-restricted.json')
+        self.assertEqual(self.sent, {'ok': 4, 'gone': 3, 'restricted': 1})
+        self.assertEqual({k[1] for k in credits._waits}, {'restricted'})
 
     async def test_retry_after_restricts_manual_and_automatic_queries_until_deadline(self):
         for key in ('personal', 'enterprise', 'plain'):

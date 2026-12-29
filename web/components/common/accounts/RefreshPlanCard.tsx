@@ -1,14 +1,7 @@
 'use client';
 
-<<<<<<< HEAD
 import {beijingDayKey} from '@/lib/beijing-time';
-
-import {useCallback, useEffect, useRef, useState} from 'react';
-||||||| 9b6c8f0
-import {useCallback, useEffect, useRef, useState} from 'react';
-=======
 import {useCallback, useEffect, useId, useRef, useState} from 'react';
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 import {CalendarClock, Loader2, Play, Plus, RotateCcw, Save, TriangleAlert, X} from 'lucide-react';
 import {accountApi, errText, settingsApi} from '@/lib/api';
 import type {

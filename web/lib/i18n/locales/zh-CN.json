@@ -444,9 +444,19 @@
     "exportConfirmDesc": "导出的压缩包里是账号授权文件，可直接用于另一台面板导入 —— 也就是说，拿到它等于拿到这些账号。请只保存在可信的地方，用完及时删除。",
     "groupNoDirShort": "（未配置账号目录）",
     "uploadJson": "上传账号",
-    "uploadAllowOverwrite": "允许覆盖同 UID 账号",
+    "uploadSelect": "选择文件并预检",
+    "uploadPreview": "导入预检",
+    "uploadCounts": "新增 {added} · 覆盖 {updated} · 拦截 {blocked}",
+    "uploadLocalOnly": "尚未写入或联系上游。预检仅核对文件和本地账号，5 分钟内有效。",
+    "uploadAdd": "新增",
+    "uploadUpdate": "覆盖",
+    "uploadTrusted": "我确认这些账号已获授权，来源可信，且没有其他程序同时续期。",
+    "uploadConfirm": "确认导入 {count} 个账号",
+    "uploadReselect": "重新选择文件",
+    "uploadAllowOverwrite": "仅允许用更新的同一账号授权覆盖原文件",
     "uploadDone": "账号导入完成",
     "uploadDoneDetail": "新增 {added} 个，覆盖 {overwritten} 个",
+    "uploadSavedPending": "文件已保存，部分账号同步未完成。请刷新账号列表核对，无需重复导入。",
     "uploadPartial": "部分文件导入失败",
     "forceRestart": "强制重启",
     "restartShort": "重启",
@@ -759,11 +769,6 @@
       "recovered": "已恢复"
     },
     "badgeNeedsRelogin": "● 需重登",
-<<<<<<< HEAD
-    "badgeNeedsReloginTitle": "上游已多次明确拒绝会话。请通过官方渠道重新登录，或单独核验积分。"
-||||||| 9b6c8f0
-    "badgeNeedsReloginTitle": "上游连续拒绝了该账号的积分查询或令牌刷新。请先点击「刷新 Token」，成功后会自动清除标记。若刷新返回 12153 或 invalid_grant，点击「重登」重新扫码。网络异常或限流时请稍后再试。"
-=======
     "badgeRevoked": "● 令牌已撤销",
     "sessionInvalid": "登录已失效",
     "badgeTokenExpired": "● 令牌已过期",
@@ -796,7 +801,6 @@
     "probeCreditReserveHint": "保留积分策略已跳过相关探测，未发送测试对话。账号状态保持不变。",
     "desktopInvalidSession": "登录态文件或备份无法读取。请检查桌面端的文件和权限，确认备份可用后再试。",
     "creditReserveActive": "上游已加载这个账号的保留值。"
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
   },
   "whatsNew": {
     "title": "本次更新：v{version}",

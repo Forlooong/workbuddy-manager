@@ -144,25 +144,12 @@ class RefreshTokenTest(unittest.TestCase):
         self.assertEqual(calls, [], '没有 refreshToken 就不该发请求')
         self.assertEqual(fields, {})
 
-<<<<<<< HEAD
-    def test_http_error_suggests_verification(self) -> None:
-||||||| 9b6c8f0
-    def test_http_error_mentions_relogin(self) -> None:
-=======
     def test_unconfirmed_http_rejection_does_not_prescribe_relogin(self) -> None:
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
         (ok, msg, _f), _ = _refresh(_Resp(401, {'error': 'x'}), self._auth())
         self.assertFalse(ok)
-<<<<<<< HEAD
-        self.assertIn('核验', msg)
-        self.assertNotIn('重新扫码', msg)
-||||||| 9b6c8f0
-        self.assertIn('重新扫码', msg, '该告诉用户刷新失败就得重新登录')
-=======
         self.assertNotIn('重新扫码', msg)
         self.assertEqual(_f['auth_signal'], 'auth_rejected')
         self.assertTrue(_f['refresh_transient'])
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
         self.assertNotIn('session_rejected', _f, '单次普通 401 不能确认登录凭证已作废')
 
     def test_temporary_failures_do_not_prescribe_relogin(self) -> None:

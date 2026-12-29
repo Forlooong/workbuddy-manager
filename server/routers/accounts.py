@@ -16,12 +16,11 @@ from itertools import count
 from math import ceil
 from pathlib import Path
 
-from fastapi import APIRouter, Body, Depends, File, HTTPException, Query, Request, UploadFile
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import StreamingResponse
 
 from .. import config, db, security, upstreamsvc
-from ..custom import shared_pool
-from ..custom import task_gate
+from ..custom import import_check, shared_pool, task_gate
 from ..iputil import client_ip
 from ..logsafe import redact_log_text
 from ..services import (
@@ -51,17 +50,11 @@ def _export_account_name(path: Path) -> str:
     return path.name[:-len('.disabled')] if path.name.endswith('.disabled') else path.name
 
 
-class _InvalidUploadProxy(ValueError):
-    pass
-
-
 def _uploaded_account(raw: object, filename: str) -> dict:
     """Normalize supported exported account JSON into ``write_auth_file`` input."""
     if not isinstance(raw, dict):
         raise ValueError('账号条目必须是对象')
     validate_account_keys(raw)
-    realm = stored_realm(raw)
-
     if any(key in raw and not isinstance(raw[key], dict) for key in ('auth', 'account')):
         raise ValueError('账号身份和凭证必须为对象')
     account = raw.get('account', raw)
@@ -86,11 +79,18 @@ def _uploaded_account(raw: object, filename: str) -> dict:
                     item = str(item)
                 if not isinstance(item, str):
                     raise ValueError('账号字段类型异常')
+                if key == 'realm':
+                    item = item.strip().lower()
+                    if not item:
+                        continue
                 normalized.add(item)
         if len(normalized) > 1:
             raise ValueError('账号字段存在冲突')
         return normalized.pop() if normalized else ''
 
+    # Use the same realm resolver for nested and flat exports.
+    domain = field_text('domain')
+    realm = stored_realm({'realm': field_text('realm'), 'domain': domain})
     uid = field_text('uid', 'user_id', numeric=True).strip()
     access_token = field_text('accessToken', 'access_token')
     refresh_token = field_text('refreshToken', 'refresh_token')
@@ -125,9 +125,13 @@ def _uploaded_account(raw: object, filename: str) -> dict:
         raise ValueError('登录时间晚于当前时间')
     expires_at = timestamp('expiresAt', 'expires_at')
     seconds = timestamp('expiresIn', 'expires_in', duration=True)
-    if seconds:
-        relative = (issued or now) + seconds
-        if expires_at and issued and abs(expires_at - relative) > 30:
+    if seconds and not issued and not expires_at:
+        raise import_check.Rejected('只有相对有效期，缺少签发时间，请重新导出')
+    if seconds and not issued and expires_at > now + seconds + 30:
+        raise import_check.Rejected('绝对到期时间与相对有效期不符')
+    if seconds and issued:
+        relative = issued + seconds
+        if expires_at and abs(expires_at - relative) > 30:
             raise ValueError('有效期不一致')
         expires_at = min(expires_at, relative) if expires_at else relative
 
@@ -137,7 +141,7 @@ def _uploaded_account(raw: object, filename: str) -> dict:
         'refresh_token': refresh_token,
         'refresh_succeeded_at': issued,
         'expires_at': expires_at,
-        'domain': field_text('domain'),
+        'domain': domain,
         'realm': realm,
         'enterprise_id': field_text('enterpriseId', 'enterprise_id', numeric=True),
         'nickname': str(value('nickname', 'name') or ''),
@@ -233,105 +237,138 @@ async def upload_accounts(
     upstream_id: int | None = Query(None),
     overwrite: bool = Query(False),
     user: dict = Depends(security.require_session_admin),
+    confirmation: str = Form(''),
+    trusted_source: bool = Form(False),
+    response: Response = None,
 ) -> dict:
-    """Import one or more account JSON files, preserving the existing account flow."""
+    """Preview by default. Revalidate the same selection and current files before writing."""
+    if response is not None:
+        response.headers['Cache-Control'] = 'private, no-store'
     group = _group(upstream_id)
     auth_dir = _require_dir(group)
+    overwrite = overwrite is True
+    ticket = confirmation if isinstance(confirmation, str) else ''
+    if ticket and trusted_source is not True:
+        raise HTTPException(400, '请确认授权来源及独立使用范围')
+
     uploaded: list[dict] = []
     added: list[dict] = []
     overwritten: list[dict] = []
     rejected: list[dict] = []
     failed: list[dict] = []
-
-    for upload in files:
-        name = upload.filename or '未命名文件'
-        # 名字不是 .json 的，**在进 try 之前**直接给出可操作的原因。
-        #
-        # 以前这条检查抛的 ValueError 会落进下面 `except ValueError` 的兜底分支，
-        # 被统一换成「文件内容无效」——用户传 PDF / CSV / 或**直接传导出得到的
-        # ZIP 包**，看到那句话完全不知道下一步干什么（现场：连传两个非 JSON
-        # 文件都被这句打回；导出侧文案还写着「可直接用于另一台面板导入」，进一步
-        # 坐实了「ZIP 可以直接传」的误判）。这里把「支持什么、ZIP 该怎么办」一次说清。
-        if not name.lower().endswith('.json'):
-            failed.append({
-                'file': name,
-                'message': '只支持 .json 文件：请上传面板导出的账号 JSON（ZIP 导出包请先解压）',
-            })
+    parsed = []
+    manifest = []
+    counts = {}
+    for number, upload in enumerate(files, 1):
+        name = str(number)
+        if not (upload.filename or '').lower().endswith('.json'):
+            failed.append({'file': name, 'message': '只支持 .json 文件，请先解压 ZIP 导出包'})
             continue
         try:
             content = await upload.read(_ACCOUNT_UPLOAD_MAX_BYTES + 1)
             if len(content) > _ACCOUNT_UPLOAD_MAX_BYTES:
-                raise ValueError('文件不能超过 2 MB')
-            raw = load_account_json(content.decode('utf-8-sig'), upload=True)
-            for entry in _uploaded_entries(raw):
-                try:
-                    account = _uploaded_account(entry, name)
-                    if account['proxy']:
-                        try:
-                            config.account_proxy({'proxy': account['proxy']})
-                        except ValueError as exc:
-                            raise _InvalidUploadProxy(str(exc)) from exc
-                    filename, existed = tencent.write_auth_file(
-                        account, auth_dir, allow_overwrite=overwrite,
-                        imported_device_token=account['device_token'])
-                    renew.note_saved_expiry(account)
-                    creditsvc.credentials_changed(account['uid'], auth_dir)
-                    # 账号元数据已随凭据在同一把锁内一次写完，不再用旧快照二次覆盖。
-                    saved = wb2api._read_account_json(auth_dir / filename)
-                    if not existed:
-                        db.record_account_added(account['uid'], auth_dir)
-                    # 国际版账号导入后自动完成地区注册激活 + 领取 trial（非阻断：失败不回滚导入）。
-                    init_summary: dict | None = None
-                    if config.GLOBAL_AUTO_INIT and realm_of(saved.get('auth') or {}) == 'global':
-                        try:
-                            init_auth = globalinit.auth_dict_from_raw(
-                                saved, auth_dir, is_default_group=bool(group.get('is_default')))
-                            init_auth['_credit_file'] = filename
-                            init_summary = await globalinit.init_stored_account(init_auth, account['uid'])
-                        except Exception as exc:  # noqa: BLE001
-                            logger.warning('导入国际版账号自动初始化异常（%s）', type(exc).__name__)
-                            init_summary = {
-                                'ok': False,
-                                'registered': False,
-                                'trial_claimed': False,
-                                'region': '',
-                                'region_source': '',
-                                'activated': False,
-                                'message': '自动初始化失败',
-                            }
-                    reload.request_reload_or_restart(account['uid'], upstream=_reload_target(group))
-                    item: dict = {'file': filename, 'uid': account['uid'], 'updated': existed}
-                    if init_summary is not None:
-                        item['init'] = init_summary
-                    uploaded.append(item)
-                    (overwritten if existed else added).append(item)
-                except tencent.AccountExistsError as exc:
-                    rejected.append({'file': name, 'uid': exc.uid, 'message': '账号已存在，未覆盖'})
-                except tencent.AuthFileChangedError:
-                    rejected.append({'file': name, 'message': '账号身份不一致或存在较新的登录，未覆盖'})
-                except RefreshLockBusy:
-                    rejected.append({'file': name, 'message': '账号正在更新，请稍后重试导入'})
-                except _InvalidUploadProxy:
-                    logger.info('导入账号线路校验失败')
-                    rejected.append({'file': name, 'message': '账号线路无效'})
-                except ValueError:
-                    logger.info('导入账号条目校验失败')
-                    rejected.append({'file': name, 'message': '账号条目无效'})
-                except Exception as exc:
-                    logger.warning('账号条目导入失败（%s）', type(exc).__name__)
-                    failed.append({'file': name, 'message': '账号导入失败'})
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            logger.info('账号文件格式校验失败（%s）', type(exc).__name__)
-            failed.append({'file': name, 'message': '文件格式无效'})
-        except ValueError as exc:
-            if str(exc) == '文件不能超过 2 MB':
                 failed.append({'file': name, 'message': '文件不能超过 2 MB'})
-            else:
-                logger.info('账号文件校验失败')
-                failed.append({'file': name, 'message': '文件内容无效'})
+                continue
+            manifest.append((number, hashlib.sha256(content).hexdigest()))
+            entries = _uploaded_entries(load_account_json(content.decode('utf-8-sig'), upload=True))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            failed.append({'file': name, 'message': '文件格式无效'})
+            continue
+        except (OSError, ValueError, RecursionError):
+            failed.append({'file': name, 'message': '文件内容无效'})
+            continue
+        for index, entry in enumerate(entries, 1):
+            place = f'{number}.{index}'
+            try:
+                account = _uploaded_account(entry, place)
+                uid = account['uid']
+                counts[uid] = counts.get(uid, 0) + 1
+                parsed.append((place, account))
+            except import_check.Rejected as exc:
+                rejected.append({'file': place, 'message': str(exc)})
+            except (ValueError, TypeError, RecursionError, OverflowError):
+                rejected.append({'file': place, 'message': '账号条目无效或字段冲突'})
+
+    try:
+        rows, holds = import_check.inventory(auth_dir)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(409, '账号目录不可用或身份异常，未导入，请核对分组') from exc
+    accepted = []
+    targets = []
+    for place, account in parsed:
+        try:
+            if counts[account['uid']] != 1:
+                raise import_check.Rejected('同一批次有重复账号，已全部跳过')
+            target = import_check.check(account, auth_dir, rows, holds, overwrite)
+        except import_check.Rejected as exc:
+            rejected.append({'file': place, 'message': str(exc)})
+            continue
+        account['_login_target'] = target
+        targets.append((place, target))
+        accepted.append((place, account))
+
+    proof = import_check.confirm(user, group, overwrite, manifest, targets, ticket)
+    if not ticket:
+        return {
+            'preview': True, 'confirmation': proof if targets else '',
+            'ready': [{'file': place, 'updated': bool(target[1])} for place, target in targets],
+            'ok': not failed and not rejected, 'uploaded': [], 'added': [], 'overwritten': [],
+            'rejected': rejected, 'failed': failed,
+        }
+    if not proof or not targets:
+        raise HTTPException(409, '预检已过期或文件、账号状态已变化，请重新预检')
+
+    for place, account in accepted:
+        if account['expires_at'] <= time.time():
+            rejected.append({'file': place, 'message': '授权已过期，请重新登录'})
+            continue
+        try:
+            filename, existed = tencent.write_auth_file(
+                account, auth_dir, allow_overwrite=overwrite,
+                imported_device_token=account['device_token'])
+        except (tencent.AccountExistsError, tencent.AuthFileChangedError, RefreshLockBusy, ValueError):
+            rejected.append({'file': place, 'message': '账号已变更或正在更新，请重新预检'})
+            continue
         except Exception as exc:
-            logger.warning('账号文件导入失败（%s）', type(exc).__name__)
-            failed.append({'file': name, 'message': '文件导入失败'})
+            logger.warning('账号条目导入失败（%s）', type(exc).__name__)
+            failed.append({'file': place, 'message': '账号导入失败'})
+            continue
+
+        # The atomic write has committed. Never invite a retry if a later step fails.
+        item: dict = {'file': filename, 'uid': account['uid'], 'updated': existed}
+        uploaded.append(item)
+        (overwritten if existed else added).append(item)
+        try:
+            renew.note_saved_expiry(account)
+            creditsvc.credentials_changed(account['uid'], auth_dir)
+            if not existed:
+                db.record_account_added(account['uid'], auth_dir)
+            # 国际版账号导入后自动完成地区注册激活 + 领取 trial（非阻断：失败不回滚导入）。
+            init_summary: dict | None = None
+            if config.GLOBAL_AUTO_INIT and account['realm'] == 'global':
+                try:
+                    saved = wb2api._read_account_json(auth_dir / filename)
+                    init_auth = globalinit.auth_dict_from_raw(
+                        saved, auth_dir, is_default_group=bool(group.get('is_default')))
+                    init_auth['_credit_file'] = filename
+                    init_summary = await globalinit.init_stored_account(init_auth, account['uid'])
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning('导入国际版账号自动初始化异常（%s）', type(exc).__name__)
+                    init_summary = {
+                        'ok': False,
+                        'registered': False,
+                        'trial_claimed': False,
+                        'region': '',
+                        'region_source': '',
+                        'activated': False,
+                        'message': '自动初始化失败',
+                    }
+            if init_summary is not None:
+                item['init'] = init_summary
+            reload.request_reload_or_restart(account['uid'], upstream=_reload_target(group))
+        except Exception as exc:
+            logger.warning('账号已保存，导入后同步失败（%s）', type(exc).__name__)
+            item['sync_pending'] = True
 
     if uploaded or rejected:
         ip = client_ip(request)
@@ -688,6 +725,8 @@ def _account_cache_key(group: dict, base_dir: Path | None) -> tuple:
 def _invalidate_account_cache(group: dict) -> None:
     """本分组的账号列表缓存作废（写操作收尾统一走这里）。"""
     accountcache.invalidate(group.get('id'))
+    from . import poolbalance
+    poolbalance.invalidate()
 
 
 def _require_dir(group: dict) -> Path:
@@ -1643,30 +1682,7 @@ async def _poll_login_once(state: str, binding: _LoginBinding) -> dict:
     except Exception as exc:  # noqa: BLE001
         logger.warning('登录后签到日志写入失败（%s），继续保存凭证', type(exc).__name__)
 
-<<<<<<< HEAD
-    # 自动签到（幂等，不阻断落盘）。CN 与 global 都支持，按账号 realm 选端点与请求头
-    auth_probe['_task_dir'] = str(_group_dir(group) or config.AUTH_DIR)
-    code, message = await tencent.checkin(auth_probe, realm_of_result)
-    db.add_checkin_log(
-        str(result.get('uid', '')), str(result.get('nickname', '')),
-        'add', code in (0, 10001), code, message,
-    )
-
-    # 供给（签到 / trial）做完了才允许重试时跳过它们 —— 标记要在**动副作用之前**
-    # 落位，否则「签到成功但标记没写」的窗口里重试仍会重跑一次。
-||||||| 9b6c8f0
-    # 自动签到（幂等，不阻断落盘）。CN 与 global 都支持，按账号 realm 选端点与请求头
-    code, message = await tencent.checkin(auth_probe, realm_of_result)
-    db.add_checkin_log(
-        str(result.get('uid', '')), str(result.get('nickname', '')),
-        'add', code in (0, 10001), code, message,
-    )
-
-    # 供给（签到 / trial）做完了才允许重试时跳过它们 —— 标记要在**动副作用之前**
-    # 落位，否则「签到成功但标记没写」的窗口里重试仍会重跑一次。
-=======
     # 同一 state 只由这一次任务完成供给，在尝试落盘前记录结果。
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
     _mark_provisioned(state)
     # 落盘前记下这份结果：万一落盘失败，重试要能只重做落盘（见 _login_ready 注释）
     _login_ready[state] = (result, realm_of_result, region_msg, time.time())
@@ -2342,22 +2358,12 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
         creditsvc.invalidate(uid, auth_dir=base_dir)
         # 列表里的「今日已签到」随之变化（issue #444 的缓存要立刻作废）。
         _invalidate_account_cache(group)
-<<<<<<< HEAD
-        _, credits, _, _, _, expiries = await creditsvc.get_credits(
-            dict(payload, _credit_source='checkin'), nickname=nickname,
-        )
-||||||| 9b6c8f0
-        _, credits, _, _, _, expiries = await creditsvc.get_credits(
-            payload, nickname=nickname,
-        )
-=======
         if code == 0 and _checkin_group_current(group, upstream_id, base_dir):
             current = _checkin_balance_auth(filename, base_dir, payload)
             if current is not None:
                 _, credits, _, _, _, expiries = await creditsvc.get_credits(
-                    current, nickname=nickname, force=True,
+                    dict(current, _credit_source='checkin'), nickname=nickname, force=True,
                 )
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 
     return {
         'ok': ok,
@@ -2389,14 +2395,8 @@ async def account_credits(
     auth = _auth_dict(raw, base_dir)
     auth['_credit_file'] = filename
     ok, value, message, cached, age, expiries = await creditsvc.get_credits(
-<<<<<<< HEAD
-        dict(_auth_dict(raw, base_dir), _credit_source='verify' if force else 'panel', _strict_credits=True),
+        dict(auth, _credit_source='verify' if force else 'panel', _strict_credits=True),
         force=force, nickname=str(acct.get('nickname') or ''),
-||||||| 9b6c8f0
-        _auth_dict(raw, base_dir), force=force, nickname=str(acct.get('nickname') or ''),
-=======
-        auth, force=force, nickname=str(acct.get('nickname') or ''),
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
     )
     return {
         'ok': ok,
@@ -2499,6 +2499,7 @@ def _skip_auto_credits(account: dict) -> bool:
     """页面心跳不测活。模型专属冷却或积分不足不等同于登录失效。"""
     return bool(
         account.get('disabled_by_panel') or account.get('manual_disabled') or account.get('disabled')
+        or account.get('session_review') or account.get('session_restricted')
         or account.get('is_expired') or account.get('needs_relogin') or account.get('invalid_reason')
         or account.get('auth_status') in ('token_expired', 'token_revoked', 'session_dead',
                                           'auth_rejected', 'account_restricted')
@@ -2510,8 +2511,8 @@ async def refresh_all_credits(
     force: bool = True,
     upstream_id: int | None = Query(None),
     file: str | None = Query(None, description='只刷新这一个账号文件（issue #432）'),
-    dashboard: bool = False,
     user: dict = Depends(security.current_user),
+    dashboard: bool = False,
 ) -> dict:
     """并发查询所有账号的积分，返回 {uid: credits} 与每条是否来自缓存。
 
@@ -2535,7 +2536,6 @@ async def refresh_all_credits(
     if force and str(user.get('role') or '') != 'admin':
         raise HTTPException(status_code=403, detail='刷新积分需要管理员权限')
 
-<<<<<<< HEAD
     single = isinstance(file, str) and bool(file.strip())
     source = ('verify' if single else 'batch') if force else ('dashboard' if dashboard is True else 'panel')
     return await query_account_credits(upstream_id, force=force, file=file, source=source)
@@ -2545,13 +2545,8 @@ async def query_account_credits(upstream_id: int | None, *, force: bool = False,
                                 file: str | None = None, source: str = 'pool',
                                 budget: float = 42.0) -> dict:
     """Shared balance reader. The calling route enforces permissions before entry."""
-    base_dir = _require_dir(_group(upstream_id))
-||||||| 9b6c8f0
-    base_dir = _require_dir(_group(upstream_id))
-=======
     group = _group(upstream_id)
     base_dir = _require_dir(group)
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
     accounts = wb2api.list_auth_accounts(base_dir)
     # 直呼路由函数（测试 / 内部复用）时拿到的是 FastAPI 的 Query 哨兵，不是 str；
     # 非字符串一律当「没传」，否则会把哨兵当成文件名去匹配（必然 404）。
@@ -2576,6 +2571,7 @@ async def query_account_credits(upstream_id: int | None, *, force: bool = False,
     # 而交互操作（测活/单号刷新）另走独立车道，谁也不会把谁饿死。
     # 只读账号也会定时走这里。一批只取一次状态，避免为每个账号重复拉全池；
     # 同址分组只使用自己目录的状态，不能把默认组同名账号的暂停带进来。
+    all_accounts = accounts
     count = len(accounts)
     if group and not force and not group.get('enabled', True):
         accounts = []
@@ -2601,6 +2597,10 @@ async def query_account_credits(upstream_id: int | None, *, force: bool = False,
                 return acc['uid'], False, None, '读取账号文件失败，请检查文件或刷新列表', False, None, [], ''
             auth = _auth_dict(raw, base_dir)
             auth['_credit_file'] = acc['file']
+            auth['_credit_source'] = 'pool' if source == 'partial_pool' else source
+            if task_gate.full_pause(acc) or acc.get('session_restricted') or (
+                    source == 'batch' and (acc.get('session_review') or acc.get('needs_relogin'))):
+                return acc['uid'], False, None, '账号已暂停、受限或待核验，已跳过', False, None, [], revision
             auth['_risk_cached'] = True
             if not force:
                 auth['_auto_credits'] = True
@@ -2611,15 +2611,7 @@ async def query_account_credits(upstream_id: int | None, *, force: bool = False,
                 return acc['uid'], False, None, '账号版本不可用或已变更，已跳过', False, None, [], ''
             if not auth['uid'] or str(auth['uid']) != acc['uid']:
                 # 排队期间文件可能已替换，不能把新账号的余额返回给旧的列表项。
-<<<<<<< HEAD
-                return acc['uid'], False, None, '账号信息缺失或已变更，请刷新列表', False, None, []
-            auth['_credit_source'] = 'pool' if source == 'partial_pool' else source
-            auth['_strict_credits'] = True
-||||||| 9b6c8f0
-                return acc['uid'], False, None, '账号信息缺失或已变更，请刷新列表', False, None, []
-=======
                 return acc['uid'], False, None, '账号信息缺失或已变更，请刷新列表', False, None, [], ''
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
             ok, value, message, cached, age, expiries = await creditsvc.get_credits(
                 auth, force=force, nickname=str(acc.get('nickname') or ''),
             )
@@ -2637,7 +2629,7 @@ async def query_account_credits(upstream_id: int | None, *, force: bool = False,
                     return await asyncio.wait_for(one(acc), left)
             except Exception:
                 pass
-            return acc['uid'], False, None, '余额未知', False, None, []
+            return acc['uid'], False, None, '余额未知', False, None, [], ''
         results = await asyncio.gather(*(bounded(a) for a in accounts))
     else:
         results = await asyncio.gather(*(one(a) for a in accounts)) if accounts else []
@@ -2670,6 +2662,12 @@ async def query_account_credits(upstream_id: int | None, *, force: bool = False,
                 continue
             failed.append(f'{uid[:12]}: {message}')
 
+    if source in ('pool', 'partial_pool'):
+        # All members count towards coverage, even when the admin UI skips them.
+        for item in all_accounts:
+            credits_map.setdefault(item['uid'], None)
+        skipped = 0
+        failed = [uid for uid, value in credits_map.items() if value is None]
     total = count - skipped
     return {
         'total': total,
@@ -2711,14 +2709,10 @@ def _checkin_block_reason(acc: dict, *, single: bool = False) -> str:
     #581 单号手动签到不改变转发和调度状态。批量与定时签到仍跳过停用账号。
     处于 cooling 但登录态仍有效的账号不拦截：签到本身可能帮助积分恢复。
     """
-<<<<<<< HEAD
     if task_gate.full_pause(acc):
         return '账号已完全暂停'
-||||||| 9b6c8f0
-=======
     if acc.get('realm_unavailable') or acc.get('invalid_reason_code') == 'realm_unavailable':
         return '账号版本不可用，请检查上游版本设置'
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
     if not single and acc.get('disabled_by_panel'):
         return '账号已在本面板临时禁用，已跳过签到'
     if not single and acc.get('manual_disabled'):
@@ -2728,18 +2722,12 @@ def _checkin_block_reason(acc: dict, *, single: bool = False) -> str:
     if accountrisk.is_risk_pause(acc):
         return '账号已保护性暂停，请先检查账号预警'
     paused_only = acc.get('disabled_by_panel') and acc.get('invalid_reason_code') == 'panel_disabled'
-<<<<<<< HEAD
     if acc.get('session_review') or acc.get('session_restricted'):
         return '账号受限或待核验，已跳过签到'
-    if acc.get('needs_relogin') or (acc.get('invalid_reason') and not paused_only):
-||||||| 9b6c8f0
-    if acc.get('needs_relogin') or (acc.get('invalid_reason') and not paused_only):
-=======
     if acc.get('auth_status') == 'token_expired':
         return '账号登录令牌已过期，已跳过签到'
     if (acc.get('needs_relogin') or acc.get('auth_status') in ('token_revoked', 'session_dead', 'auth_rejected')
             or (acc.get('invalid_reason') and not paused_only)):
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
         return '账号登录态已失效，请重新登录后再签到'
     if acc.get('is_expired'):
         return '账号登录令牌已过期，已跳过签到'
@@ -3556,8 +3544,8 @@ async def _refresh_one_token(filename: str, base_dir: Path, *, batch: bool = Fal
                      else filename + '.disabled')
         if (base_dir / alternate).exists():
             filename = alternate
-    hold = creditsvc.hold_kinds().get(uid)
-    if hold == 'restricted' or (batch and hold):
+    hold = creditsvc.hold_kinds(base_dir).get(uid)
+    if hold == 'restricted' or (batch and hold) or task_gate.paused(base_dir, uid):
         return {'ok': False, 'message': '账号保护中，续期已跳过', 'nickname': nickname,
                 'uid': uid, 'expires_at': None}
     payload['_renew_source'] = 'batch_renew' if batch else 'renew'
@@ -3646,9 +3634,6 @@ async def refresh_all_tokens(upstream_id: int | None = Query(None),
     async def one(acc: dict) -> dict:
         filename = acc['file']
         async with sem:
-            if str(acc.get('uid')) in creditsvc.held_since():
-                return {'file': filename, 'nickname': '', 'uid': str(acc.get('uid')),
-                        'ok': False, 'message': '登录告警保护中，批量续期已跳过'}
             r = await _refresh_one_token(filename, base_dir, batch=True)
         return {
             'file': filename,
@@ -4339,96 +4324,18 @@ async def account_move(
     src_dir = _require_dir(src)
     dst_dir = _require_dir(dst)
 
-<<<<<<< HEAD
-    # 找到磁盘上的真实文件（两种形态都试，与 read_account_file_any 同口径）
-    name = str(filename)
-    candidates = ([name, name[: -len('.disabled')]] if name.endswith('.disabled')
-                  else [name, name + '.disabled'])
-    src_path: Path | None = None
-    for cand in candidates:
-        cand_path = wb2api._safe_file(cand, src_dir)
-        if cand_path.exists():
-            src_path = cand_path
-            break
-    if src_path is None:
-        raise HTTPException(status_code=404, detail='账号文件不存在')
-
-    dst_path = dst_dir / src_path.name
-    if dst_path.exists():
-        raise HTTPException(
-            status_code=409,
-            detail=(f'目标分组「{dst["name"]}」里已有同名文件 {src_path.name}；'
-                    '请先处理它（改名或删除）再移动，避免覆盖掉那份凭据'),
-        )
     async with creditqueue.manual_change(src):
-        try:
-            raw = json.loads(src_path.read_text(encoding='utf-8'))
-            moving = str((raw.get('account') or {}).get('uid') or '')
-        except (ValueError, OSError, AttributeError):
-            moving = ''
+        with _account_file_operation():
+            raw = wb2api.read_account_file_any(filename, src_dir)
+        moving = str((raw.get('account') or {}).get('uid') or raw.get('uid') or '')
         await task_gate.ensure_mutable(src, moving)
-        if shared_pool.managed(dst):
-            if not moving:
-                raise HTTPException(409, '无法确认账号身份')
-            for directory in (dst_dir, *shared_pool.peers(dst_dir)):
-                if directory != src_dir and tencent.find_auth_file_for_uid(moving, directory):
-                    raise HTTPException(409, '共享池已有该账号')
-        if moving and task_gate.paused(dst_dir, moving):
+        if task_gate.paused(dst_dir, moving):
             raise HTTPException(409, '请先解除目标分组中的完全暂停')
-        try:
-            dst_dir.mkdir(parents=True, exist_ok=True)
-            if dst_path.exists():
-                raise HTTPException(409, '目标分组已有同名文件')
-            shutil.move(str(src_path), str(dst_path))
-        except OSError as exc:
-            raise HTTPException(status_code=500, detail=f'移动失败：{exc}') from exc
-
-    uid = ''
-    try:
-        moved = json.loads(dst_path.read_text(encoding='utf-8'))
-        uid = str((moved.get('account') or {}).get('uid') or '')
-    except Exception:  # noqa: BLE001 —— 读不出 uid 不影响移动，只是少了重载收尾
-        uid = ''
-||||||| 9b6c8f0
-    # 找到磁盘上的真实文件（两种形态都试，与 read_account_file_any 同口径）
-    name = str(filename)
-    candidates = ([name, name[: -len('.disabled')]] if name.endswith('.disabled')
-                  else [name, name + '.disabled'])
-    src_path: Path | None = None
-    for cand in candidates:
-        cand_path = wb2api._safe_file(cand, src_dir)
-        if cand_path.exists():
-            src_path = cand_path
-            break
-    if src_path is None:
-        raise HTTPException(status_code=404, detail='账号文件不存在')
-
-    dst_path = dst_dir / src_path.name
-    if dst_path.exists():
-        raise HTTPException(
-            status_code=409,
-            detail=(f'目标分组「{dst["name"]}」里已有同名文件 {src_path.name}；'
-                    '请先处理它（改名或删除）再移动，避免覆盖掉那份凭据'),
-        )
-    try:
-        dst_dir.mkdir(parents=True, exist_ok=True)
-        shutil.move(str(src_path), str(dst_path))
-    except OSError as exc:
-        raise HTTPException(status_code=500, detail=f'移动失败：{exc}') from exc
-
-    uid = ''
-    try:
-        moved = json.loads(dst_path.read_text(encoding='utf-8'))
-        uid = str((moved.get('account') or {}).get('uid') or '')
-    except Exception:  # noqa: BLE001 —— 读不出 uid 不影响移动，只是少了重载收尾
-        uid = ''
-=======
-    with _account_file_operation():
-        moved_name, moved = wb2api.move_auth_account(filename, src_dir, dst_dir)
+        with _account_file_operation():
+            moved_name, moved = wb2api.move_auth_account(filename, src_dir, dst_dir, expected_uid=moving)
     uid = str((moved.get('account') or {}).get('uid') or moved.get('uid') or '')
     if uid:
         creditsvc.move_session(uid, src_dir, dst_dir, _auth_dict(moved, dst_dir))
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
     db.move_account_added(uid, src_dir, dst_dir)
     # 源分组少一个、目标分组多一个：两份列表缓存都要作废（issue #444）。
     _invalidate_account_cache(src)
@@ -4712,10 +4619,8 @@ async def account_full_pause(filename: str, body: dict = Body(...),
             raise HTTPException(503, '当前上游不支持完全暂停')
         task_gate.remember(directory, uid, value)
         creditqueue.note_manual_change(group, uid, value)
-        creditsvc.invalidate(uid)
+        creditsvc.invalidate(uid, auth_dir=directory)
         _invalidate_account_cache(group)
-        from . import poolbalance
-        poolbalance.invalidate()
     security.audit(user, 'account.full_pause', '', f'paused={value}')
     return {'ok': True, 'paused': value}
 

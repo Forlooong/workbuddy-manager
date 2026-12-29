@@ -162,8 +162,7 @@ class SessionDeadTest(_IsolatedDb):
                     self.assertFalse(ok)
                     self.assertIsNone(value)
                     if status == 429:
-                        self.assertIn('HTTP 429', message)
-                        self.assertIn('已暂停相关后台请求', message)
+                        self.assertIn('code=429', message)
                     else:
                         self.assertIn(f'code={status}', message)
                     self.assertIn(uid, credits.session_dead_uids())

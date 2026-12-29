@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import io
 import tempfile
+import time
 import unittest
 import zipfile
 from pathlib import Path
@@ -13,6 +14,7 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from server import config, security
+from server.tests.upload_fixture import confirm_upload
 from server.routers import accounts
 
 
@@ -44,12 +46,12 @@ class AccountUploadTest(unittest.TestCase):
         canonical = {
             'account': {'uid': 'canonical-1', 'nickname': 'Canonical'},
             'auth': {'accessToken': 'at-1', 'refreshToken': 'rt-1',
-                     'expiresAt': 4102444800, 'domain': 'www.codebuddy.cn', 'realm': 'cn'},
+                     'expiresAt': int(time.time()) + 7200, 'domain': 'www.codebuddy.cn', 'realm': 'cn'},
             'device_token': 'device-1',
         }
         flat = [{'uid': 'flat-1', 'access_token': 'at-2', 'refresh_token': 'rt-2',
-                 'expires_at': 4102444800, 'nickname': 'Flat'}]
-        response = self.client.post(
+                 'expires_at': int(time.time()) + 7200, 'nickname': 'Flat'}]
+        response = confirm_upload(self.client,
             '/api/accounts/upload',
             files=[
                 ('files', ('canonical.json', json.dumps(canonical), 'application/json')),
@@ -68,39 +70,39 @@ class AccountUploadTest(unittest.TestCase):
         self.assertEqual(self.reload.call_count, 2)
 
     def test_bad_file_does_not_block_valid_file(self) -> None:
-        response = self.client.post(
+        response = confirm_upload(self.client,
             '/api/accounts/upload',
             files=[
                 ('files', ('bad.json', '{"account": {}}', 'application/json')),
                 ('files', ('good.json', json.dumps({
-                    'uid': 'good-1', 'access_token': 'at', 'expires_at': 4102444800,
+                    'uid': 'good-1', 'access_token': 'at', 'refresh_token': 'rt-at', 'expires_at': int(time.time()) + 7200,
                 }), 'application/json')),
             ],
         )
         self.assertEqual(response.status_code, 200)
         body = response.json()
         self.assertEqual([item['uid'] for item in body['uploaded']], ['good-1'])
-        self.assertEqual(body['rejected'][0]['file'], 'bad.json')
+        self.assertEqual(body['rejected'][0]['file'], '1.1')
         self.assertTrue((self.auth_dir / 'workbuddy-good-1.json').exists())
 
     def test_duplicate_uid_is_reported_as_update(self) -> None:
-        self.client.post('/api/accounts/upload', files=[
+        confirm_upload(self.client, '/api/accounts/upload', files=[
             ('files', ('first.json', json.dumps({
-                'uid': 'same-1', 'access_token': 'old', 'expires_at': 4102444800,
+                'uid': 'same-1', 'access_token': 'old', 'refresh_succeeded_at': int(time.time()) - 60, 'refresh_token': 'rt-old', 'expires_at': int(time.time()) + 7200,
             }), 'application/json')),
         ])
-        response = self.client.post('/api/accounts/upload', files=[
+        response = confirm_upload(self.client, '/api/accounts/upload', files=[
             ('files', ('second.json', json.dumps({
-                'uid': 'same-1', 'access_token': 'new', 'expires_at': 4102444800,
+                'uid': 'same-1', 'access_token': 'new', 'refresh_succeeded_at': int(time.time()), 'refresh_token': 'rt-new', 'expires_at': int(time.time()) + 7200,
             }), 'application/json')),
         ])
-        self.assertEqual(response.json()['rejected'][0]['uid'], 'same-1')
+        self.assertIn('未覆盖', response.json()['rejected'][0]['message'])
         self.assertEqual(json.loads((self.auth_dir / 'workbuddy-same-1.json').read_text())
                          ['auth']['accessToken'], 'old')
 
-        response = self.client.post('/api/accounts/upload?overwrite=true', files=[
+        response = confirm_upload(self.client, '/api/accounts/upload?overwrite=true', files=[
             ('files', ('second.json', json.dumps({
-                'uid': 'same-1', 'access_token': 'new', 'expires_at': 4102444800,
+                'uid': 'same-1', 'access_token': 'new', 'refresh_succeeded_at': int(time.time()), 'refresh_token': 'rt-new', 'expires_at': int(time.time()) + 7200,
             }), 'application/json')),
         ])
         self.assertEqual(response.json()['overwritten'][0]['uid'], 'same-1')
@@ -108,17 +110,16 @@ class AccountUploadTest(unittest.TestCase):
                          ['auth']['accessToken'], 'new')
 
     def test_imports_multiple_accounts_from_one_json_array(self) -> None:
-        response = self.client.post('/api/accounts/upload', files=[
+        response = confirm_upload(self.client, '/api/accounts/upload', files=[
             ('files', ('accounts.json', json.dumps([
-                {'uid': 'array-1', 'access_token': 'at-1', 'expires_at': 4102444800},
-                {'uid': 'array-2', 'access_token': 'at-2', 'expires_at': 4102444800},
+                {'uid': 'array-1', 'access_token': 'at-1', 'refresh_token': 'rt-at-1', 'expires_at': int(time.time()) + 7200},
+                {'uid': 'array-2', 'access_token': 'at-2', 'refresh_token': 'rt-at-2', 'expires_at': int(time.time()) + 7200},
             ]), 'application/json')),
         ])
         self.assertEqual(response.status_code, 200)
         self.assertEqual([item['uid'] for item in response.json()['uploaded']], ['array-1', 'array-2'])
 
     def test_preserves_login_clock_and_rejects_conflicting_or_malformed_import(self) -> None:
-        import time
         now = int(time.time())
         valid = {'account': {'uid': 'exported'}, 'auth': {
             'accessToken': 'saved', 'refreshToken': 'rotated', 'expiresAt': (now + 900) * 1000},
@@ -131,7 +132,7 @@ class AccountUploadTest(unittest.TestCase):
             {'uid': 'bad5', 'accessToken': 'x', 'expiresAt': True},
             {'uid': 'bad6', 'accessToken': 'x', 'refresh_succeeded_at': now + 86400},
         ]
-        response = self.client.post('/api/accounts/upload', files=[
+        response = confirm_upload(self.client, '/api/accounts/upload', files=[
             ('files', ('set.json', json.dumps([valid, *bad]), 'application/json'))])
         self.assertEqual(len(response.json()['added']), 1, response.text)
         self.assertEqual(len(response.json()['rejected']), len(bad))
@@ -142,7 +143,7 @@ class AccountUploadTest(unittest.TestCase):
         self.assertEqual(saved['auth']['expiresAt'], now + 900)
         valid['refresh_succeeded_at'] = now - 90
         valid['auth'].update(accessToken='old-access', refreshToken='old-refresh')
-        retry = self.client.post('/api/accounts/upload?overwrite=true', files=[
+        retry = confirm_upload(self.client, '/api/accounts/upload?overwrite=true', files=[
             ('files', ('old.json', json.dumps(valid), 'application/json'))])
         self.assertFalse(retry.json()['uploaded'])
         self.assertEqual(json.loads(path.read_bytes()), saved)
@@ -150,15 +151,15 @@ class AccountUploadTest(unittest.TestCase):
     def test_ambiguous_auth_keys_reject_only_affected_entries(self) -> None:
         # Do not use json.dumps here. A dict would already have lost repeated keys.
         content = '''{"accounts":[
-            {"uid":"keep","access_token":"saved","extra":{"uid":"x","uid":"y"}},
+            {"uid":"keep","access_token":"saved","refresh_token":"rt","expires_at":EXPIRES,"extra":{"uid":"x","uid":"y"}},
             {"uid":"other","uid":"bad1","accessToken":"private"},
             {"account":{"uid":"bad2","UID":"other"},"auth":{"accessToken":"private"}},
             {"uid":"bad3","auth":{"accessToken":"private","accessToken":"another"}},
             {"uid":"bad4","auth":{"accessToken":"private","RefreshToken":"secret"}},
             {"uid":"bad5","auth":{},"auth":{"accessToken":"private"}},
             {"uid":"bad6","accessToken":"private","expires_in":100,"expires_in":200}
-        ]}'''
-        response = self.client.post('/api/accounts/upload', files=[
+        ]}'''.replace('EXPIRES', str(int(time.time()) + 3600))
+        response = confirm_upload(self.client, '/api/accounts/upload', files=[
             ('files', ('set.json', content, 'application/json'))])
         self.assertEqual([row['uid'] for row in response.json()['added']], ['keep'])
         self.assertEqual(len(response.json()['rejected']), 6, response.text)
@@ -168,29 +169,29 @@ class AccountUploadTest(unittest.TestCase):
 
     def test_repeated_accounts_wrapper_does_not_silently_drop_first_list(self) -> None:
         content = '{"accounts":[],"accounts":[{"uid":"bad","accessToken":"private"}]}'
-        response = self.client.post('/api/accounts/upload', files=[
+        response = confirm_upload(self.client, '/api/accounts/upload', files=[
             ('files', ('set.json', content, 'application/json'))])
         self.assertFalse(response.json()['uploaded'])
         self.assertNotIn('private', response.text)
         self.assertFalse(list(self.auth_dir.glob('*.json')))
 
-    def test_imports_flat_export_without_expiry(self) -> None:
-        response = self.client.post('/api/accounts/upload', files=[
+    def test_rejects_flat_export_without_expiry(self) -> None:
+        response = confirm_upload(self.client, '/api/accounts/upload', files=[
             ('files', ('flat-no-expiry.json', json.dumps({
                 'uid': 'no-expiry', 'access_token': 'at', 'refresh_token': 'rt',
-                'created_at': 4102444800,
+                'created_at': int(time.time()) + 7200,
             }), 'application/json')),
         ])
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json()['added'][0]['uid'], 'no-expiry')
-        saved = json.loads((self.auth_dir / 'workbuddy-no-expiry.json').read_text())
-        self.assertEqual(saved['auth']['expiresAt'], 0)
+        self.assertIn('到期时间', response.json()['rejected'][0]['message'])
+        self.assertFalse(list(self.auth_dir.iterdir()))
 
     def test_imports_expires_in_as_duration(self) -> None:
         with mock.patch.object(accounts.time, 'time', return_value=1_700_000_000):
-            response = self.client.post('/api/accounts/upload', files=[
+            response = confirm_upload(self.client, '/api/accounts/upload', files=[
                 ('files', ('flat-duration.json', json.dumps({
-                    'uid': 'duration-1', 'access_token': 'at', 'expiresIn': 3600,
+                    'uid': 'duration-1', 'access_token': 'at', 'refresh_token': 'rt', 'expiresIn': 3600,
+                    'refresh_succeeded_at': 1_700_000_000,
                 }), 'application/json')),
             ])
         self.assertEqual(response.status_code, 200)
@@ -198,20 +199,20 @@ class AccountUploadTest(unittest.TestCase):
         self.assertEqual(saved['auth']['expiresAt'], 1_700_003_600)
 
     def test_rejects_path_like_uid_without_writing_outside_auth_dir(self) -> None:
-        response = self.client.post('/api/accounts/upload', files=[
+        response = confirm_upload(self.client, '/api/accounts/upload', files=[
             ('files', ('unsafe.json', json.dumps({
-                'uid': '../x', 'access_token': 'at', 'expires_at': 4102444800,
+                'uid': '../x', 'access_token': 'at', 'refresh_token': 'rt-at', 'expires_at': int(time.time()) + 7200,
             }), 'application/json')),
         ])
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.json()['uploaded'], [])
-        self.assertEqual(response.json()['rejected'][0]['file'], 'unsafe.json')
+        self.assertEqual(response.json()['rejected'][0]['file'], '1.1')
         self.assertFalse((self.auth_dir.parent / 'x.json').exists())
 
     def test_rejects_file_over_two_megabytes_without_writing(self) -> None:
         content = json.dumps({'uid': 'large', 'access_token': 'at',
-                              'expires_at': 4102444800}).encode() + b' ' * (2 * 1024 * 1024)
-        response = self.client.post('/api/accounts/upload', files=[
+                              'expires_at': int(time.time()) + 7200}).encode() + b' ' * (2 * 1024 * 1024)
+        response = confirm_upload(self.client, '/api/accounts/upload', files=[
             ('files', ('large.json', content, 'application/json')),
         ])
         self.assertEqual(response.status_code, 200)
@@ -219,7 +220,7 @@ class AccountUploadTest(unittest.TestCase):
         self.assertFalse((self.auth_dir / 'workbuddy-large.json').exists())
 
     def test_invalid_json_does_not_write_any_file(self) -> None:
-        response = self.client.post('/api/accounts/upload', files=[
+        response = confirm_upload(self.client, '/api/accounts/upload', files=[
             ('files', ('invalid.json', b'{not json', 'application/json')),
         ])
         self.assertEqual(response.status_code, 200)
@@ -227,9 +228,9 @@ class AccountUploadTest(unittest.TestCase):
         self.assertEqual(list(self.auth_dir.glob('*')), [])
 
     def test_unknown_proxy_is_rejected_before_writing(self) -> None:
-        response = self.client.post('/api/accounts/upload', files=[
+        response = confirm_upload(self.client, '/api/accounts/upload', files=[
             ('files', ('proxy.json', json.dumps({
-                'uid': 'proxy-1', 'access_token': 'at', 'expires_at': 4102444800,
+                'uid': 'proxy-1', 'access_token': 'at', 'refresh_token': 'rt-at', 'expires_at': int(time.time()) + 7200,
                 'proxy': 'missing',
             }), 'application/json')),
         ])
@@ -239,9 +240,9 @@ class AccountUploadTest(unittest.TestCase):
 
     def test_known_proxy_is_saved(self) -> None:
         with mock.patch.object(config, 'proxy_routes', return_value={'route-a': 'http://proxy.local:8080'}):
-            response = self.client.post('/api/accounts/upload', files=[
+            response = confirm_upload(self.client, '/api/accounts/upload', files=[
                 ('files', ('proxy.json', json.dumps({
-                    'uid': 'proxy-2', 'access_token': 'at', 'expires_at': 4102444800,
+                    'uid': 'proxy-2', 'access_token': 'at', 'refresh_token': 'rt-at', 'expires_at': int(time.time()) + 7200,
                     'proxy': 'route-a',
                 }), 'application/json')),
             ])
@@ -252,9 +253,9 @@ class AccountUploadTest(unittest.TestCase):
         with self.assertLogs(accounts.logger, level='WARNING') as logs, \
                 mock.patch.object(accounts.tencent, 'write_auth_file',
                                   side_effect=OSError('C:\\private\\auths\\secret.json')):
-            response = self.client.post('/api/accounts/upload', files=[
+            response = confirm_upload(self.client, '/api/accounts/upload', files=[
                 ('files', ('error.json', json.dumps({
-                    'uid': 'error-1', 'access_token': 'at', 'expires_at': 4102444800,
+                    'uid': 'error-1', 'access_token': 'at', 'refresh_token': 'rt-at', 'expires_at': int(time.time()) + 7200,
                 }), 'application/json')),
             ])
         self.assertEqual(response.status_code, 200)
@@ -266,11 +267,11 @@ class AccountUploadTest(unittest.TestCase):
     def test_exports_each_account_as_a_reimportable_json_file(self) -> None:
         enabled = {
             'account': {'uid': 'export-1', 'nickname': 'One'},
-            'auth': {'accessToken': 'at-1', 'expiresAt': 4102444800},
+            'auth': {'accessToken': 'at-1', 'expiresAt': int(time.time()) + 7200},
         }
         disabled = {
             'account': {'uid': 'export-2', 'nickname': 'Two'},
-            'auth': {'accessToken': 'at-2', 'expiresAt': 4102444800},
+            'auth': {'accessToken': 'at-2', 'refreshToken': 'rt-2', 'expiresAt': int(time.time()) + 7200},
         }
         (self.auth_dir / 'workbuddy-export-1.json').write_text(
             json.dumps(enabled), encoding='utf-8')
@@ -308,7 +309,7 @@ class ImportExportAuditTest(AccountUploadTest):
     def test_export_writes_an_audit_entry(self) -> None:
         (self.auth_dir / 'workbuddy-audit-1.json').write_text(json.dumps({
             'account': {'uid': 'audit-1', 'nickname': 'A'},
-            'auth': {'accessToken': 'at', 'expiresAt': 4102444800},
+            'auth': {'accessToken': 'at', 'expiresAt': int(time.time()) + 7200},
         }), encoding='utf-8')
         rows: list[tuple] = []
         with mock.patch.object(security, 'audit',
@@ -326,7 +327,7 @@ class ImportExportAuditTest(AccountUploadTest):
         for i in range(5):
             (self.auth_dir / f'workbuddy-bulk-{i}.json').write_text(json.dumps({
                 'account': {'uid': f'bulk-{i}', 'nickname': f'B{i}'},
-                'auth': {'accessToken': 'at', 'expiresAt': 4102444800},
+                'auth': {'accessToken': 'at', 'expiresAt': int(time.time()) + 7200},
             }), encoding='utf-8')
         with mock.patch.object(accounts.logger, 'warning') as warning:
             response = self.client.get('/api/accounts/export')
@@ -344,12 +345,12 @@ class ImportExportAuditTest(AccountUploadTest):
     def test_import_writes_an_audit_entry(self) -> None:
         payload = {
             'account': {'uid': 'audit-2', 'nickname': 'B'},
-            'auth': {'accessToken': 'at-2', 'expiresAt': 4102444800},
+            'auth': {'accessToken': 'at-2', 'refreshToken': 'rt-2', 'expiresAt': int(time.time()) + 7200},
         }
         rows: list[tuple] = []
         with mock.patch.object(security, 'audit',
                                side_effect=lambda *a, **k: rows.append((a, k))):
-            response = self.client.post(
+            response = confirm_upload(self.client,
                 '/api/accounts/upload',
                 files=[('files', ('a.json', json.dumps(payload).encode(), 'application/json'))])
         self.assertEqual(response.status_code, 200, response.text)
@@ -372,7 +373,7 @@ class AccountImportHardeningTest(AccountUploadTest):
         """
         for name in ('result.pdf', '1.svg', 'accounts.zip'):
             with self.subTest(name=name):
-                response = self.client.post('/api/accounts/upload', files=[
+                response = confirm_upload(self.client, '/api/accounts/upload', files=[
                     ('files', (name, b'not json at all', 'application/octet-stream')),
                 ])
                 self.assertEqual(response.status_code, 200)
@@ -393,20 +394,20 @@ class AccountImportHardeningTest(AccountUploadTest):
             first = {
                 'account': {'uid': 'keep-1', 'nickname': '旧'},
                 'auth': {'accessToken': 'at-old', 'refreshToken': 'rt-old',
-                         'expiresAt': 4102444800},
-                'device_token': 'dt-old',
+                         'expiresAt': int(time.time()) + 7200},
+                'device_token': 'dt-old', 'refresh_succeeded_at': int(time.time()) - 60,
                 'proxy': 'route-a',
             }
-            r1 = self.client.post('/api/accounts/upload', files=[
+            r1 = confirm_upload(self.client, '/api/accounts/upload', files=[
                 ('files', ('a.json', json.dumps(first).encode(), 'application/json'))])
             self.assertEqual(r1.json()['added'][0]['uid'], 'keep-1')
 
             second = {
-                'account': {'uid': 'keep-1', 'nickname': '新'},
+                'account': {'uid': 'keep-1', 'nickname': '新'}, 'refresh_succeeded_at': int(time.time()),
                 'auth': {'accessToken': 'at-new', 'refreshToken': 'rt-new',
-                         'expiresAt': 4102444801},
+                         'expiresAt': int(time.time()) + 7800},
             }
-            r2 = self.client.post('/api/accounts/upload?overwrite=true', files=[
+            r2 = confirm_upload(self.client, '/api/accounts/upload?overwrite=true', files=[
                 ('files', ('b.json', json.dumps(second).encode(), 'application/json'))])
             self.assertEqual(r2.json()['overwritten'][0]['uid'], 'keep-1')
 
@@ -424,9 +425,9 @@ class AccountImportHardeningTest(AccountUploadTest):
         保留先扫到的 enabled 那份——上游实际加载的就是它。
         """
         enabled = {'account': {'uid': 'dup-1', 'nickname': '启用'},
-                   'auth': {'accessToken': 'at-e', 'expiresAt': 4102444800}}
+                   'auth': {'accessToken': 'at-e', 'expiresAt': int(time.time()) + 7200}}
         disabled = {'account': {'uid': 'dup-1', 'nickname': '停用'},
-                    'auth': {'accessToken': 'at-d', 'expiresAt': 4102444800}}
+                    'auth': {'accessToken': 'at-d', 'expiresAt': int(time.time()) + 7200}}
         (self.auth_dir / 'workbuddy-dup-1.json').write_text(
             json.dumps(enabled), encoding='utf-8')
         (self.auth_dir / 'workbuddy-dup-1.json.disabled').write_text(

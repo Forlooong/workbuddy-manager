@@ -55,7 +55,7 @@ from pathlib import Path
 from time import monotonic as _refresh_clock
 
 from .. import config, db, upstreamsvc
-from ..custom import billing_observation
+from ..custom import billing_observation, task_gate
 from . import accountrisk, credits as creditsvc
 from . import taskpacing
 from . import tencent, wb2api
@@ -309,40 +309,13 @@ async def _refresh_locked(filename: str, base_dir: Path | None, auth: dict) -> _
 async def _refresh_attempt(filename: str, base_dir: Path | None, auth: dict, key: bytes,
                            rotation_key: bytes, step: int, gate: RefreshWait) -> _RefreshResult:
     uid = str(auth.get('uid') or '')
-    source = auth.get('_renew_source', 'renew')
+    event = {}
     try:
+        if task_gate.paused(base_dir or config.AUTH_DIR, uid):
+            return False, '账号已完全暂停', {'refresh_skipped': True}
         with billing_observation.capture() as event:
             ok, message, fields = await tencent.refresh_token(auth)
     except Exception as exc:  # 单个请求异常不能中断整批
-<<<<<<< HEAD
-        return False, f'刷新失败（{type(exc).__name__}），请稍后再试', {}
-    if not ok:
-        try:
-            if tencent.same_credentials(wb2api.read_account_file(filename, base_dir), auth):
-                kind = ('session' if fields.get('session_rejected') else
-                        billing_observation.failure(event, message, renewal=True))
-                if kind == 'session':
-                    creditsvc.note_session_failure(uid)
-                elif kind in ('gateway', 'restricted'):
-                    creditsvc.note_session_failure(uid, kind)
-                if event.get('http') or kind != 'invalid':
-                    billing_observation.remember(uid, source, kind, event)
-        except (OSError, ValueError):
-            pass
-        return False, message, {}
-||||||| 9b6c8f0
-        return False, f'刷新失败（{type(exc).__name__}），请稍后再试', {}
-    if not ok:
-        if fields.get('session_rejected'):
-            # 刷新的凭证被拒绝也要记一次，普通 401、429 和网络错误不计。
-            # 若等待响应期间已重登，不把旧账号的失败记到新的登录态上。
-            try:
-                if tencent.same_credentials(wb2api.read_account_file(filename, base_dir), auth):
-                    creditsvc.note_session_failure(uid)
-            except (OSError, ValueError):
-                pass
-        return False, message, {}
-=======
         ok, message, fields = False, f'刷新失败（{type(exc).__name__}），请稍后再试', {'refresh_transient': True}
     if (ok and fields.get('access_token') == auth.get('access_token')
             and 0 < auth['expires_at'] <= time.time()
@@ -361,6 +334,26 @@ async def _refresh_attempt(filename: str, base_dir: Path | None, auth: dict, key
             key = _backoff_key(filename, base_dir, auth)
             step = 0
         ok, message, fields = False, '续期未返回有效的访问令牌，已暂停重试', {'refresh_transient': True}
+    source = auth.get('_renew_source', 'renew')
+    if not ok:
+        signal = fields.get('auth_signal')
+        category = billing_observation.category(signal) or billing_observation.failure(event, message)
+        if fields.get('session_rejected'):
+            category = 'session'
+        if category == 'gateway' and creditsvc._locally_expired(auth):
+            category = 'expired'
+        try:
+            raw = wb2api.read_account_file(filename, base_dir)
+            if tencent.same_refresh_snapshot(raw, auth):
+                billing_observation.remember(uid, source, category, event, directory=base_dir)
+                if category in ('gateway', 'restricted', 'session'):
+                    session = creditsvc.session_fingerprint(filename, _account_payload(raw, base_dir))
+                    creditsvc.note_session_failure(uid, base_dir, session=session, kind=category)
+            elif fields.get('session_rejected') or signal:
+                return False, '账号登录状态已变更，已忽略较早的回执', {'refresh_skipped': True}
+        except (OSError, ValueError):
+            if fields.get('session_rejected') or signal:
+                return False, '无法核对当前账号，已忽略旧回执', {'refresh_skipped': True}
     throttled = fields.get('refresh_throttled') is True
     if not ok and (throttled or fields.get('refresh_transient')):
         now = _refresh_clock()
@@ -395,19 +388,8 @@ async def _refresh_attempt(filename: str, base_dir: Path | None, auth: dict, key
     with _backoff_lock:
         _backoff.pop(key, None)
     if not ok:
-        if fields.get('session_rejected') or fields.get('auth_signal'):
-            try:
-                raw = wb2api.read_account_file(filename, base_dir)
-                if not tencent.same_refresh_snapshot(raw, auth):
-                    return False, '账号登录状态已变更，已忽略较早的回执', {'refresh_skipped': True}
-                if fields.get('session_rejected'):
-                    session = creditsvc.session_fingerprint(filename, _account_payload(raw, base_dir))
-                    creditsvc.note_session_failure(uid, base_dir, session=session)
-            except (OSError, ValueError):
-                return False, '无法核对当前账号，已忽略旧回执', {'refresh_skipped': True}
         return False, message, {k: fields[k] for k in ('auth_signal', 'refresh_throttled', 'retry_after')
                                 if k in fields}
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 
     # 换发的令牌不能沿用已过期凭证的时间，否则每次巡检和对话都会再刷一遍。
     if 'expires_at' not in fields and fields.get('access_token') != auth.get('access_token'):
@@ -421,21 +403,12 @@ async def _refresh_attempt(filename: str, base_dir: Path | None, auth: dict, key
             return _unsaved_rotation(rotation_key, changed=True)
         return False, str(exc), {'refresh_skipped': True}
     except (ValueError, OSError) as exc:
-<<<<<<< HEAD
-        return False, f'{message}，但写入账号文件失败：{err_text(exc)}（有效期未保存）', {}
-    billing_observation.remember(uid, source, 'recovered', event, was_held=uid in creditsvc.held_since())
-    creditsvc.clear_session_dead(uid)
-    creditsvc.invalidate(uid)
-||||||| 9b6c8f0
-        return False, f'{message}，但写入账号文件失败：{err_text(exc)}（有效期未保存）', {}
-    creditsvc.clear_session_dead(uid)
-=======
         if fields.get('refresh_token') and fields['refresh_token'] != auth.get('refresh_token'):
             return _unsaved_rotation(rotation_key)
         return False, f'令牌已换发，但写入账号文件失败（{type(exc).__name__}），请检查目录权限', {}
     note_saved_expiry(fields)
+    billing_observation.remember(uid, source, 'recovered', event, directory=base_dir)
     _invalidate_old_session(uid, base_dir)
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
     if uid:
         try:
             await accountrisk.note_refresh_success(uid, auth['_risk_auth_dir'],
@@ -538,16 +511,10 @@ async def refresh_all(force: bool = False, now: int | None = None, *, opened_aft
         # 面板停用（改名）的账号不续期：它已退出账号池，用户明确表示不用它。
         # 但**状态位停用（manual_disabled）要照常续期**——那条路的语义是
         # 「只摘对话流量，凭证与积分保持活跃」（issue #45）。
-<<<<<<< HEAD
-        from ..custom import task_gate
-        if (acct.get('disabled_by_panel') or task_gate.paused(base_dir, acct.get('uid'))
-                or str(acct.get('uid')) in creditsvc.held_since()):
-||||||| 9b6c8f0
-        if acct.get('disabled_by_panel'):
-=======
         edition = routable_realm(acct)
-        if acct.get('disabled_by_panel') or acct.get('realm_unavailable') or edition is None:
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
+        if (acct.get('disabled_by_panel') or acct.get('realm_unavailable') or edition is None
+                or task_gate.paused(base_dir or config.AUTH_DIR, acct.get('uid'))
+                or str(acct.get('uid')) in creditsvc.held_since(base_dir)):
             stats['skipped'] += 1
             continue
         # 注意：`skip_tasks` 只跳过**成长任务**（签到/旅行/活跃等），不跳过
@@ -613,18 +580,8 @@ async def refresh_all(force: bool = False, now: int | None = None, *, opened_aft
             _note_failure(label, '缺少 refreshToken，无法续期（需重新扫码或登录）', acct)
             stats['failed'] += 1
             continue
-<<<<<<< HEAD
-        if str(payload.get('uid')) in creditsvc.held_since():
-            stats['checked'] -= 1
-            stats['skipped'] += 1
-            continue
         payload['_renew_source'] = 'scheduled'
-        ok, message, _ = await refresh_and_save(name, base_dir, payload)
-||||||| 9b6c8f0
-        ok, message, _ = await refresh_and_save(name, base_dir, payload)
-=======
         ok, message, fields = await refresh_and_save(name, base_dir, payload)
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
         if not ok:
             if fields.get('refresh_busy') or fields.get('refresh_skipped'):
                 stats['checked'] -= 1

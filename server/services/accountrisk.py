@@ -13,14 +13,9 @@ import time
 import weakref
 
 from .. import config, db, upstreamsvc
-<<<<<<< HEAD
-from ..custom import shared_pool
-||||||| 9b6c8f0
-=======
+from ..custom import shared_pool, task_gate
 from ..logsafe import redact_log_text
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 from . import accountcache, wb2api
-from ..custom import task_gate
 
 _task: asyncio.Task | None = None
 MIN_WAIT, MAX_WAIT = 300, 21600
@@ -201,7 +196,7 @@ async def paused_targets(directory: Path | str | None) -> set[str]:
     scope = scope_of(directory)
     group = _group(directory)
     status = {} if group is None or upstreamsvc.uses_local_group_pool(group) else await _remote_status(group, scope)
-    return _sync_pauses(scope, status)
+    return _sync_pauses(scope, status, group)
 
 
 async def batch_status(group: dict) -> dict:
@@ -209,18 +204,18 @@ async def batch_status(group: dict) -> dict:
     initialize()
     scope = scope_of(group['auth_dir'])
     status = await _remote_status(group, scope)
-    _sync_pauses(scope, status)
+    _sync_pauses(scope, status, group)
     return status
 
 
-def _sync_pauses(scope: str, status: dict) -> set[str]:
+def _sync_pauses(scope: str, status: dict, group=None) -> set[str]:
     # Cached deadlines expire during outages too. Old protection_active flags
     # and reason prefixes cannot create permanent automatic stops.
     protected = {r['uid'] for r in db.query('''SELECT DISTINCT uid FROM account_risk_events
         WHERE scope=? AND (pause_until>? OR needs_review=1)''', (scope, int(time.time())))}
     if status.get('connected'):
         local = ({a['uid'] for a in wb2api.list_auth_accounts(Path(scope))}
-                 if shared_pool.managed(group) else None)
+                 if group and shared_pool.managed(group) else None)
         for account in status.get('accounts') or []:
             uid = str(account.get('uid') or '')
             if local is not None and uid not in local:

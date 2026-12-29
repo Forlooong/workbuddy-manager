@@ -111,7 +111,6 @@ for (const flags of [{manual_disabled: true}, {needs_relogin: true}, {manual_dis
 }
 assert.equal(availabilityOf({...online, manual_disabled: true, disabled: true}), 'manualDisabled');
 assert.equal(needsRelogin({...online, disabled_by_panel: true, needs_relogin: true}), false);
-<<<<<<< HEAD
 for (const a of [{...online, session_review: true},
   {...online, session_review: true, disabled: true, disabled_reason: 'manager:needs_relogin'}]) {
   assert.equal(availabilityOf(a), 'sessionReview');
@@ -121,8 +120,8 @@ for (const a of [{...online, session_review: true},
 }
 assert.equal(availabilityOf({...online, session_restricted: true}), 'disabled');
 assert.equal(availabilityOf({...online, session_review: false}), 'online');
-||||||| 9b6c8f0
-=======
+assert.equal(availabilityOf({...online, session_review: true, manual_disabled: true}), 'manualDisabled');
+assert.equal(availabilityOf({...online, session_review: true, disabled: true, auth_status: 'token_revoked'}), 'needsRelogin');
 const stopped = {...online, disabled_by_panel: true, in_pool: false, disabled: true, auth_status: 'account_restricted'};
 assert.equal(availabilityOf(stopped), 'disabledByPanel');
 assert.equal(availabilityTitleKey('disabledByPanel', stopped), 'logs.hintRestricted');
@@ -146,7 +145,6 @@ assert.equal(isAccountBanned(stoppedCredit), false);
 assert.equal(availabilityTitleKey('disabledByPanel', stoppedCredit), 'accounts.creditRestrictedTitle');
 assert.equal(availabilityOf(withCreditStatus(policy, creditFlag)), 'disabled');
 assert.equal(availabilityOf(withCreditStatus(policy, {cached: false})), 'disabled');
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 const rejected = {...online, needs_relogin: true};
 assert.equal(needsRelogin(rejected), true);
 assert.equal(accountBalance(rejected, {ok: 950}), null);

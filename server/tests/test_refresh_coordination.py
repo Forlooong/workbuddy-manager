@@ -152,7 +152,7 @@ class CoordinatedRefreshTest(unittest.IsolatedAsyncioTestCase):
         self.refresh.assert_awaited_once()
         expected = credits.session_fingerprint(
             self.name, renew._account_payload(wb2api.read_account_file(self.name, self.directory), self.directory))
-        self.note.assert_called_once_with('sample', self.directory, session=expected)
+        self.note.assert_called_once_with('sample', self.directory, session=expected, kind='session')
         self.clear.assert_not_called()
         self.reply = True, '刷新成功', {'access_token': 'restored-at'}
         self.assertTrue((await self.manual())['ok'])

@@ -444,9 +444,19 @@
     "exportConfirmDesc": "書き出したアーカイブには各アカウントの認証ファイルが入っており、別のパネルにそのまま取り込めます。つまり、これを手に入れた人はそれらのアカウントを手に入れたのと同じです。信頼できる場所に保管し、使い終わったら速やかに削除してください。",
     "groupNoDirShort": "（アカウントディレクトリなし）",
     "uploadJson": "JSONをアップロード",
-    "uploadAllowOverwrite": "同じ UID のアカウントを上書き",
+    "uploadSelect": "ファイルを選んで確認",
+    "uploadPreview": "インポートの確認",
+    "uploadCounts": "追加 {added} · 更新 {updated} · 除外 {blocked}",
+    "uploadLocalOnly": "ファイルとローカルのアカウントのみ確認しました。書き込みや外部通信はありません。5 分間有効です。",
+    "uploadAdd": "追加",
+    "uploadUpdate": "更新",
+    "uploadTrusted": "利用許可と提供元を確認し、他のアプリによる認証の更新を停止しました。",
+    "uploadConfirm": "{count} 件をインポート",
+    "uploadReselect": "ファイルを選び直す",
+    "uploadAllowOverwrite": "同じアカウントの新しい認証情報のみ上書きする",
     "uploadDone": "アカウントを取り込みました",
     "uploadDoneDetail": "追加 {added} 件、上書き {overwritten} 件",
+    "uploadSavedPending": "ファイルは保存済みですが、一部のアカウントが未同期です。再度取り込まずに一覧を更新して確認してください。",
     "uploadPartial": "一部のファイルを取り込めませんでした",
     "forceRestart": "強制再起動",
     "restartShort": "再起動",
@@ -759,11 +769,6 @@
       "recovered": "回復"
     },
     "badgeNeedsRelogin": "● 再ログイン",
-<<<<<<< HEAD
-    "badgeNeedsReloginTitle": "上流でセッションが繰り返し拒否されました。公式のログイン手順を使用するか残高を確認してください。"
-||||||| 9b6c8f0
-    "badgeNeedsReloginTitle": "このアカウントの残高照会またはトークン更新が上流で連続して拒否されました。まず「Token 更新」をお試しください。成功すると表示が消えます。更新時に 12153 または invalid_grant が返された場合は「再ログイン」から再度スキャンしてください。通信エラーやレート制限の場合は、しばらくしてからお試しください。"
-=======
     "badgeRevoked": "● トークン失効",
     "sessionInvalid": "セッション失効",
     "badgeTokenExpired": "● トークン期限切れ",
@@ -796,7 +801,6 @@
     "probeCreditReserveHint": "クレジット確保の設定により、該当するテストチャットの送信を見送りました。アカウントの状態は変わりません。",
     "desktopInvalidSession": "デスクトップのログイン情報またはバックアップを読み取れません。ファイルとアクセス権を確認し、バックアップが利用できる状態で再試行してください。",
     "creditReserveActive": "このアカウントの保留ポイント設定が上流に反映されました。"
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
   },
   "whatsNew": {
     "title": "今回の更新：v{version}",

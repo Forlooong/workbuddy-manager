@@ -186,15 +186,11 @@ def create_upstream(name: object, base_url: object, api_key: object = '',
     if not nm:
         raise ValueError('上游名称不能为空')
     url = normalize_base_url(base_url)
-<<<<<<< HEAD
-    shared_pool.guard({}, {'auth_dir': normalize_auth_dir(auth_dir)})
-||||||| 9b6c8f0
-=======
     directory = normalize_auth_dir(auth_dir)
+    shared_pool.guard({}, {'auth_dir': directory})
     group = {'base_url': url, 'auth_dir': directory}
     single = _local_pool_option(local_single_account, group, '固定接单')
     expiring = _local_pool_option(local_expiring_first, group, '临期积分优先')
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
     now = int(time.time())
     uid = db.execute(
         'INSERT INTO upstreams(name, base_url, api_key, note, enabled, auth_dir, container, '
@@ -242,10 +238,7 @@ def _update_group(current: dict, patch: dict) -> dict | None:
         fields['auth_dir'] = normalize_auth_dir(patch['auth_dir'])
     if 'container' in patch:
         fields['container'] = normalize_container(patch['container'])
-<<<<<<< HEAD
     shared_pool.guard(current, fields)
-||||||| 9b6c8f0
-=======
     changed = any(k in fields and fields[k] != current[k] for k in ('base_url', 'auth_dir'))
     if 'local_single_account' in patch or changed:
         # 地址/目录变化时，新池必须明确选择是否开启。原池绑定与配置在同一条
@@ -257,7 +250,6 @@ def _update_group(current: dict, patch: dict) -> dict | None:
     if 'local_expiring_first' in patch or changed:
         fields['local_expiring_first'] = _local_pool_option(
             patch.get('local_expiring_first', False), {**current, **fields}, '临期积分优先')
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
     if fields:
         fields['updated_at'] = int(time.time())
         assignments = ', '.join(f'{k} = ?' for k in fields)

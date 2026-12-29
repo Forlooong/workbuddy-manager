@@ -3,12 +3,14 @@ import asyncio
 import json
 from pathlib import Path
 import tempfile
+import time
 import unittest
 from unittest import mock
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from server import config, db, security, upstreamsvc
+from server.tests.upload_fixture import confirm_upload
 from server.routers import accounts
 from server.services import tencent, wb2api
 
@@ -91,8 +93,10 @@ class AccountAddedTimeTest(unittest.TestCase):
         app.dependency_overrides[security.require_session_admin]=lambda:{'username':'admin','role':'admin'}
         with TestClient(app) as client, mock.patch.object(security,'audit'):
             def upload(overwrite=False):
-                return client.post('/api/accounts/upload?overwrite='+str(overwrite).lower(),
-                    files={'files':('new.json',json.dumps(self.result),'application/json')})
+                return confirm_upload(client, '/api/accounts/upload?overwrite='+str(overwrite).lower(),
+                    files={'files':('new.json',json.dumps(dict(self.result,
+                                   expires_at=int(time.time()) + 7200, refresh_succeeded_at=int(time.time()))),
+                                   'application/json')})
             with mock.patch.object(db.time,'time',return_value=1000):
                 response=upload();self.assertEqual(response.status_code,200);self.assertTrue(response.json()['ok'])
             with mock.patch.object(db.time,'time',return_value=2000):

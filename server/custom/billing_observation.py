@@ -33,13 +33,13 @@ def capture():
         _current.reset(token)
 
 
-def observe(response):
-    """Read only known response categories. Classification never trusts an error page."""
+def observe(response, signal=''):
+    """Record upstream-normalized evidence. Only allowlisted fields leave this call."""
     event = _current.get()
     if event is None:
         return
-    status = response.status_code
-    if type(status) is not int or not 100 <= status <= 599:
+    status = getattr(response, 'status_code', None)
+    if type(status) is not int or not 100 <= status < 600:
         return
     event.clear()
     event['http'] = status
@@ -51,57 +51,38 @@ def observe(response):
         return
     try:
         body = response.json()
-    except Exception:
+    except (ValueError, AttributeError, TypeError, RecursionError):
         body = None
-    obj = body if isinstance(body, dict) else {}
-    raw = obj.get('code')
-    code = str(raw).strip() if type(raw) in (int, str) else ''
-    if code in _CODES:
-        event['code'] = code
-    if not 200 <= status < 300 and status not in (400, 401, 403):
-        event['kind'] = 'denied'
-        return
-    error = obj.get('error')
-    if error == 'invalid_grant':
-        event.update(code='invalid_grant', kind='session')
-    elif code == '12153' or code == 'invalid_grant':
-        event['kind'] = 'session'
-    elif code == '429':
-        event['kind'] = 'limited'
-    elif code == '11140':
-        # This code also represents model throttling. Require specific ban semantics.
-        message = ' '.join(v[:1024] for k in ('msg', 'message', 'error_description')
-                           if isinstance(v := obj.get(k), str))
-        event['kind'] = 'restricted' if re.search(
-            r'\brequest illegal\b|\baccount banned\b|账号存在异常行为|已被限制使用', message, re.I
-        ) else 'limited'
-    elif status == 401 or code == '401':
-        challenge = str((getattr(response, 'headers', None) or {}).get('www-authenticate', ''))
-        if error == 'access_token_revoked' or re.search(r'\baccess_token_revoked\b', challenge, re.I):
-            event.update(code='revoked', kind='session')
-        else:
-            event['kind'] = 'gateway'
-    elif status == 403 or code == '403':
-        event['kind'] = 'denied'
+    if isinstance(body, dict):
+        code = str(body.get('code', '')).strip()
+        if code in _CODES:
+            event['code'] = code
+        if body.get('error') == 'invalid_grant' and status in (200, 400, 401):
+            event['code'] = 'invalid_grant'
+    kind = category(signal)
+    if kind:
+        event['kind'] = kind
 
 
-def failure(event, message, *, renewal=False):
-    if event.get('kind') in _KINDS:
+def category(signal):
+    return {'account_restricted': 'restricted', 'auth_gateway_unavailable': 'gateway',
+            'auth_rejected': 'gateway', 'token_expired': 'expired',
+            'token_revoked': 'session', 'session_dead': 'session'}.get(signal)
+
+
+def failure(event, message):
+    if event.get('kind'):
         return event['kind']
-    if not event.get('http'):
-        # Compatibility with built-in adapters that return only the normalized message.
-        if not renewal:
-            m = re.fullmatch(r'(?:企业额度)?查询失败 code=(401|12153)', message or '')
-            if m:
-                event['code'] = m[1]
-                return 'gateway' if m[1] == '401' else 'session'
-        if (message or '').startswith(('查询异常', '企业额度查询异常', '刷新异常')):
-            return 'network'
+    if event.get('http') == 403:
+        return 'denied'
+    if not event.get('http') and str(message).startswith(('查询异常', '企业额度查询异常', '刷新异常')):
+        return 'network'
     return 'invalid'
 
 
-def _key(uid):
-    return hashlib.sha256(str(uid).encode()).hexdigest()
+def _key(uid, directory=None):
+    from ..services.credits import session_scope
+    return hashlib.sha256((session_scope(directory) + ':' + str(uid)).encode()).hexdigest()
 
 
 def _clean(raw, now):
@@ -128,16 +109,16 @@ def history():
     return raw if isinstance(raw, dict) else {}
 
 
-def recent(uid, data=None):
+def recent(uid, data=None, directory=None):
     try:
-        rows = (history() if data is None else data).get(_key(uid), [])
+        rows = (history() if data is None else data).get(_key(uid, directory), [])
         now = int(time.time())
         return [v for x in rows[-_DEPTH:] if (v := _clean(x, now))]
     except Exception:
         return []
 
 
-def remember(uid, source, category, observation=None, *, was_held=False):
+def remember(uid, source, category, observation=None, *, was_held=False, directory=None):
     """At most four observations per opaque UID, bounded globally and on reads."""
     if not uid or category not in _KINDS:
         return
@@ -147,7 +128,7 @@ def remember(uid, source, category, observation=None, *, was_held=False):
                             source=source if source in _SOURCES else 'balance'), now)
         if not entry:
             return
-        key = _key(uid)
+        key = _key(uid, directory)
         with db._lock:
             data = history()
             records = {}
@@ -168,8 +149,8 @@ def remember(uid, source, category, observation=None, *, was_held=False):
         logger.warning('Billing diagnostic not saved')
 
 
-def forget(uid):
+def forget(uid, directory=None):
     with db._lock:
         rows = history()
-        if rows.pop(_key(uid), None) is not None:
+        if rows.pop(_key(uid, directory), None) is not None:
             db.set_setting(_KEY, rows)

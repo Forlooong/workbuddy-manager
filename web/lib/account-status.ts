@@ -42,12 +42,8 @@ export type AvailabilityTier =
   | 'manualDisabled'
   /** 积分查询或刷新令牌连续收到认证拒绝，积分快照不可信 */
   | 'needsRelogin'
-<<<<<<< HEAD
   | 'sessionReview'
-||||||| 9b6c8f0
-=======
   | 'creditRestricted'
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
   | 'riskPaused'
   | 'expired'
   /** 本次读不到上游状态，运行时字段全部未知（`upstream.connected !== true`） */
@@ -122,15 +118,8 @@ export function mergePoolStatus(
       in_pool: true,
       poolUnknown: false,
       healthy: typeof p.healthy === 'boolean' ? p.healthy : null,
-<<<<<<< HEAD
       disabled: p.disabled_reason === 'manager:needs_relogin' ? false : typeof p.disabled === 'boolean' ? p.disabled : null,
       disabled_reason: typeof p.disabled_reason === 'string' && p.disabled_reason !== 'manager:needs_relogin' ? p.disabled_reason : '',
-||||||| 9b6c8f0
-      disabled: typeof p.disabled === 'boolean' ? p.disabled : null,
-      disabled_reason: typeof p.disabled_reason === 'string' ? p.disabled_reason : '',
-=======
-      disabled: typeof p.disabled === 'boolean' ? p.disabled : null,
-      disabled_reason: reason,
       // 账号列表有短时缓存。不能把上一轮的认证结论覆盖到刚恢复的账号上。
       creditRestricted: creditQueryRestricted(a),
       auth_status: p.disabled === true && a.disabled === true && reason === (a.disabled_reason ?? '')
@@ -144,7 +133,6 @@ export function mergePoolStatus(
         ? p.cool_remaining_sec : null,
       rate_limited_models: Array.isArray(p.rate_limited_models)
         ? p.rate_limited_models.filter((m) => typeof m?.model === 'string') : [],
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
       // 上游的手动停用状态位（issue #45）。取的是**这份快照**的值——用户点了
       // 停用后状态位由上游持有，本页靠心跳拿到新值；不取的话徽章要等下次整页
       // 刷新才更新，点了按钮看着没反应。
@@ -309,15 +297,9 @@ export function isFullyPaused(a: Account): boolean {
 }
 
 export function canCheckin(a: Account, mode: 'single' | 'batch'): boolean {
-<<<<<<< HEAD
   if (isFullyPaused(a) || a.session_review || a.session_restricted) return false;
-  if (a.checkin_supported === false || a.disabled || a.needs_relogin || a.is_expired) return false;
-||||||| 9b6c8f0
-  if (a.checkin_supported === false || a.disabled || a.needs_relogin || a.is_expired) return false;
-=======
   if (isRealmUnavailable(a) || isAccountAmbiguous(a) || a.checkin_supported === false || a.disabled || isAccountBanned(a) || sessionInvalid(a)
       || authCooling(a) || creditQueryRestricted(a) || a.is_expired) return false;
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
   if (mode === 'single' && !String(a.uid ?? '').trim()) return false;
   if (a.refresh_risk?.needs_review || (a.refresh_risk?.until ?? 0) * 1000 > Date.now()) return false;
   if (a.invalid_reason && !(a.disabled_by_panel && a.invalid_reason_code === 'panel_disabled')) {
@@ -335,29 +317,14 @@ export function availabilityOf(a: Account): AvailabilityTier {
   // 若不先判就会落到 notLoaded，显示成「未加载 / 账号文件可能有问题」——
   // 而它其实是用户自己刚点的「停用」，看着像故障（实测会在界面上造成这种误导）。
   if (a.disabled_by_panel) return 'disabledByPanel';
-<<<<<<< HEAD
-  // 明确被上游限制使用时，重新扫码和手动启用都无法恢复。旧登录标记和手动
-  // 停用位可能同时存在，不能让它们遮住限制原因或把该账号送进重登队列。
-  if (a.session_restricted) return 'disabled';
-||||||| 9b6c8f0
-  // 明确被上游限制使用时，重新扫码和手动启用都无法恢复。旧登录标记和手动
-  // 停用位可能同时存在，不能让它们遮住限制原因或把该账号送进重登队列。
-=======
   // 限制不能靠重登解除。人工停用也不能因为一次认证失败被拉进恢复队列。
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
   if (!isAccountBanned(a)) {
-<<<<<<< HEAD
-    if (a.session_review) return 'sessionReview';
-    if (a.needs_relogin === true) return 'needsRelogin';
-||||||| 9b6c8f0
-    if (a.needs_relogin === true) return 'needsRelogin';
-=======
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
     if (a.manual_disabled === true) return 'manualDisabled';
     if (!a.disabled && creditQueryRestricted(a)) return 'creditRestricted';
     if (sessionInvalid(a)) return 'needsRelogin';
+    if (a.session_review) return 'sessionReview';
   }
-  if (a.disabled === true) return 'disabled';
+  if (a.disabled === true || a.session_restricted) return 'disabled';
   // 「看不到上游」必须早于「不在池里」，以免误报账号文件损坏。
   if (a.poolUnknown) return 'unknown';
   if (a.refresh_risk?.needs_review || (a.refresh_risk?.until ?? 0) * 1000 > Date.now()) return 'riskPaused';
@@ -415,19 +382,7 @@ function authStatus(a?: Account): Account['auth_status'] {
 }
 
 export function isAccountBanned(a?: Account): boolean {
-<<<<<<< HEAD
-  if (a?.session_restricted) return true;
-  const reason = String(a?.disabled_reason || '');
-  if (a?.disabled !== true || /11128|11-128|channel check|渠道校验/i.test(reason)) return false;
-  return /账号存在异常行为|已被限制使用/.test(reason)
-    || (/\b11140\b/.test(reason) && /request illegal|account banned/i.test(reason));
-||||||| 9b6c8f0
-  const reason = String(a?.disabled_reason || '');
-  if (a?.disabled !== true || /11128|11-128|channel check|渠道校验/i.test(reason)) return false;
-  return /账号存在异常行为|已被限制使用/.test(reason)
-    || (/\b11140\b/.test(reason) && /request illegal|account banned/i.test(reason));
-=======
-  return authStatus(a) === 'account_restricted';
+  return a?.session_restricted === true || authStatus(a) === 'account_restricted';
 }
 
 function policyRestricted(a?: Account): boolean {
@@ -445,7 +400,6 @@ export function sessionInvalid(a: Account): boolean {
   const status = authStatus(a);
   if (status === 'account_restricted' || (!a.disabled && creditQueryRestricted(a))) return false;
   return a.needs_relogin === true || (status != null && !authCooling(a));
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 }
 
 /** 长期未活动阈值（#523）：只做弱提示，不参与可用性分档、不自动禁用。 */
@@ -460,13 +414,7 @@ const LONG_IDLE_MS = 7 * 24 * 60 * 60 * 1000;
  * 的提示。`needs_relogin` / 禁用 / 冷却 / 未加载等状态已经有更明确的徽章，这里不重复。
  */
 export function isLongIdle(a: Account): boolean {
-<<<<<<< HEAD
-  if (a.session_review || a.session_restricted || a.needs_relogin === true || a.disabled === true || a.manual_disabled === true
-||||||| 9b6c8f0
-  if (a.needs_relogin === true || a.disabled === true || a.manual_disabled === true
-=======
-  if (isRealmUnavailable(a) || a.needs_relogin === true || a.disabled === true || a.manual_disabled === true
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
+  if (a.session_review || a.session_restricted || isRealmUnavailable(a) || a.needs_relogin === true || a.disabled === true || a.manual_disabled === true
       || a.cooling === true || a.is_expired === true || a.in_pool === false) {
     return false;
   }
@@ -486,21 +434,6 @@ export function disabledReasonText(a: Account): string {
   return isAccountBanned(a) ? reason.replace(/,?\s*re-login required\.?/gi, '') : reason;
 }
 
-<<<<<<< HEAD
-/** 账号状态和积分独立刷新。认证失效后，之前成功查到的余额也必须作废。 */
-export function accountBalance(
-  a: Pick<Account, 'uid' | 'credits' | 'needs_relogin' | 'session_review' | 'session_restricted'>,
-  live: Record<string, number>,
-) {
-  return a.needs_relogin || a.session_review || a.session_restricted ? null : live[a.uid] ?? a.credits;
-||||||| 9b6c8f0
-/** 账号状态和积分独立刷新。认证失效后，之前成功查到的余额也必须作废。 */
-export function accountBalance(
-  a: Pick<Account, 'uid' | 'credits' | 'needs_relogin'>,
-  live: Record<string, number>,
-) {
-  return a.needs_relogin ? null : live[a.uid] ?? a.credits;
-=======
 /** 单号刷新返回 null 时丢弃旧的实时值，其他账号保持不变。 */
 export function updateLiveCredits(
   received: Record<string, number | null>,
@@ -511,7 +444,6 @@ export function updateLiveCredits(
       (entry): entry is [string, number] => typeof entry[1] === 'number' && Number.isFinite(entry[1]),
     ),
   );
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 }
 
 /** 一个 uid 可在不同分组使用不同账单，先按来源读取，再按 uid 去重。 */
@@ -523,7 +455,7 @@ type CreditAccount = Account & {creditKey?: string; creditRevisionMismatch?: boo
 
 // 即使限制状态优先显示、不能通过重登解除，已标为失效的旧会话余额仍须作废。
 function staleBalance(a: Account) {
-  return isAccountAmbiguous(a) || a.needs_relogin === true || sessionInvalid(a) || authCooling(a) || creditQueryRestricted(a)
+  return a.session_review === true || a.session_restricted === true || isAccountAmbiguous(a) || a.needs_relogin === true || sessionInvalid(a) || authCooling(a) || creditQueryRestricted(a)
     || (isRealmUnavailable(a) && authStatus(a) != null);
 }
 
@@ -581,14 +513,10 @@ export function availabilityLabelKey(tier: AvailabilityTier, a?: Account): strin
       return 'accounts.badgeDisabledByPanel';
     case 'manualDisabled':
       return 'accounts.badgeManualDisabled';
-<<<<<<< HEAD
     case 'sessionReview':
       return 'accounts.badgeReview';
-||||||| 9b6c8f0
-=======
     case 'creditRestricted':
       return 'accounts.badgeCreditRestricted';
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
     case 'needsRelogin':
       switch (authStatus(a)) {
         case 'token_revoked': return 'accounts.badgeRevoked';
@@ -635,18 +563,12 @@ export function availabilityTitleKey(tier: AvailabilityTier, a?: Account): strin
     // 点了「停用」签到也停了，或者反过来以为积分还在涨。
     case 'disabledByPanel':
     case 'manualDisabled':
-<<<<<<< HEAD
-      return 'accounts.badgeManualDisabledTitle';
-    case 'sessionReview':
-      return 'accounts.badgeReviewTitle';
-||||||| 9b6c8f0
-      return 'accounts.badgeManualDisabledTitle';
-=======
       if (a && isAccountBanned(a)) return availabilityTitleKey('disabled', a);
       if (a && creditQueryRestricted(a)) return 'accounts.creditRestrictedTitle';
       if (a && sessionInvalid(a)) return availabilityTitleKey('needsRelogin', a);
       return tier === 'disabledByPanel' ? 'accounts.badgeDisabledByPanelTitle' : 'accounts.badgeManualDisabledTitle';
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
+    case 'sessionReview':
+      return 'accounts.badgeReviewTitle';
     case 'needsRelogin':
       switch (authStatus(a)) {
         case 'token_revoked': return 'logs.hintRevoked';
@@ -679,13 +601,9 @@ export function availabilityClass(tier: AvailabilityTier): string {
     case 'unknown':
       return 'text-muted-foreground';
     case 'cooling':
-<<<<<<< HEAD
     case 'sessionReview':
-||||||| 9b6c8f0
-=======
     case 'realmUnavailable':
     case 'creditRestricted':
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
     case 'riskPaused':
       return 'text-amber-600 dark:text-amber-400';
     case 'neverSucceeded':

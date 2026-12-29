@@ -60,15 +60,11 @@ import {
   availabilityOf,
   availabilityTitleKey,
   canCheckin,
-<<<<<<< HEAD
   isFullyPaused,
-||||||| 9b6c8f0
-=======
   creditMatchesAccount,
   creditQueryRestricted,
   withCreditStatus,
   isAccountAmbiguous,
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
   isAccountBanned,
   isLongIdle,
   isRealmUnavailable,
@@ -527,31 +523,9 @@ export default function AccountsPage() {
     try {
       const r = await accountApi.refreshCredits(force, groupId, file);
       if (generation !== creditsGeneration.current) return;
-<<<<<<< HEAD
-      setCreditsFailed(false);
-      setLiveCredits(
-        Object.fromEntries(
-          Object.entries(r.credits).filter(([, v]) => typeof v === 'number') as [string, number][],
-        ),
-      );
-      setCreditsMeta(r.meta ?? {});
-      await reloadAll();
-      if (generation !== creditsGeneration.current) return;
-      if (r.failed.length === 0) {
-||||||| 9b6c8f0
-      setCreditsFailed(false);
-      setLiveCredits(
-        Object.fromEntries(
-          Object.entries(r.credits).filter(([, v]) => typeof v === 'number') as [string, number][],
-        ),
-      );
-      setCreditsMeta(r.meta ?? {});
-      if (r.failed.length === 0) {
-=======
       if (!file) setCreditsFailed(false);
       applyCredits(r, !file, pending);
       if (!r.failed?.length) {
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
         notify.ok(t('accounts.creditsRefreshed'), t('accounts.creditsRefreshedDetail', {ok: r.succeeded, total: r.total}));
       } else {
         notify.warn(t('accounts.creditsPartial'), t('accounts.creditsPartialDetail', {ok: r.succeeded, total: r.total}));
@@ -559,66 +533,7 @@ export default function AccountsPage() {
       // 积分查询可能置位或清除登录告警。只读账号列表，不再发起第二轮余额查询。
       void reload();
     } catch (e) {
-<<<<<<< HEAD
-      if (generation === creditsGeneration.current) notify.err(errText(e));
-    } finally {
-      if (generation === creditsGeneration.current) setCreditsBusy(false);
-    }
-  }, [groupId, t, reloadAll]);
-
-  /** 只刷新单个账号的积分（issue #432）：账号多时不必把整池都打一遍上游 */
-  const refreshOneCredits = useCallback(async (file: string) => {
-    const generation = creditsGeneration.current;
-    setCreditsBusy(true);
-    try {
-      const r = await accountApi.refreshCredits(true, groupId, file);
-||||||| 9b6c8f0
-      if (generation === creditsGeneration.current) notify.err(errText(e));
-    } finally {
-      if (generation === creditsGeneration.current) setCreditsBusy(false);
-    }
-  }, [groupId, t]);
-
-  /** 只刷新单个账号的积分（issue #432）：账号多时不必把整池都打一遍上游 */
-  const refreshOneCredits = useCallback(async (file: string) => {
-    const generation = creditsGeneration.current;
-    setCreditsBusy(true);
-    try {
-      const r = await accountApi.refreshCredits(true, groupId, file);
-=======
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
       if (generation !== creditsGeneration.current) return;
-<<<<<<< HEAD
-      const num = Object.fromEntries(
-        Object.entries(r.credits).filter(([, v]) => typeof v === 'number') as [string, number][],
-      );
-      setLiveCredits((prev) => {
-        const next = {...prev};
-        for (const uid of Object.keys(r.credits)) delete next[uid];
-        return {...next, ...num};
-      });
-      setCreditsMeta((prev) => ({...prev, ...(r.meta ?? {})}));
-      await reloadAll();
-      if (generation !== creditsGeneration.current) return;
-      if (r.failed.length === 0) {
-        notify.ok(t('accounts.creditsRefreshed'), t('accounts.creditsRefreshedDetail',
-          {ok: r.succeeded, total: r.total}));
-      } else {
-        notify.warn(t('accounts.creditsPartial'), t('accounts.creditsPartialDetail',
-          {ok: r.succeeded, total: r.total}));
-||||||| 9b6c8f0
-      const num = Object.fromEntries(
-        Object.entries(r.credits).filter(([, v]) => typeof v === 'number') as [string, number][],
-      );
-      setLiveCredits((prev) => ({...prev, ...num}));
-      setCreditsMeta((prev) => ({...prev, ...(r.meta ?? {})}));
-      if (r.failed.length === 0) {
-        notify.ok(t('accounts.creditsRefreshed'), t('accounts.creditsRefreshedDetail',
-          {ok: r.succeeded, total: r.total}));
-      } else {
-        notify.warn(t('accounts.creditsPartial'), t('accounts.creditsPartialDetail',
-          {ok: r.succeeded, total: r.total}));
-=======
       // 请求整体失败同样不能让上次的“实时”标签残留。按本次查询范围回退到快照。
       const uid = file && accounts?.find((a) => a.file === file)?.uid;
       if (!file) {
@@ -626,7 +541,6 @@ export default function AccountsPage() {
         setCreditsFailed(true);
       } else if (uid) {
         applyCredits({credits: {[uid]: null}}, false, pending);
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
       }
       notify.err(errText(e));
     } finally {
@@ -635,13 +549,7 @@ export default function AccountsPage() {
         setCreditsBusy(false);
       }
     }
-<<<<<<< HEAD
-  }, [groupId, t, reloadAll]);
-||||||| 9b6c8f0
-  }, [groupId, t]);
-=======
   }, [accounts, applyCredits, groupId, reload, t]);
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 
   /** 一键刷新所有账号的 accessToken（真的续期，末尾只重载一次上游） */
   const [refreshTokensBusy, setRefreshTokensBusy] = useState(false);
@@ -1295,18 +1203,14 @@ export default function AccountsPage() {
   }
 
   function renderStatus(a: Account) {
-<<<<<<< HEAD
     if (isFullyPaused(a)) return (
       <Badge variant="secondary" className="rounded-full text-amber-700 dark:text-amber-400">
         {t('keys.runtimePaused')}
       </Badge>
     );
-||||||| 9b6c8f0
-=======
     if (confirmingLogins.get(a.uid) && !isAccountBanned(a) && !isAccountAmbiguous(a) && !isRealmUnavailable(a)) {
       return <Badge variant="secondary" className="rounded-full" role="status">{t('addAccount.checking')}</Badge>;
     }
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
     const tier = availabilityOf(a);
     const label = t(availabilityLabelKey(tier, a));
 
@@ -1549,47 +1453,10 @@ export default function AccountsPage() {
    *  所以快照值：① 打「上游快照」标签；② **不用红色** ——「快照说 0」不等于
    *  「确实没积分」，不该报警。
    */
-<<<<<<< HEAD
-  function renderCredits(a: Account) {
-    // 「需重登」优先于任何余额：实时值可能是失效前查到的旧数，单账号刷新失败
-    // 时也不会被删掉；继续展示数字会让人以为账号还能用（2026-11-28 审查）。
-    if (a.session_review || a.session_restricted) {
-      return <span className="text-xs text-muted-foreground">—</span>;
-    }
-    if (a.needs_relogin) {
-      if (availabilityOf(a) !== 'needsRelogin') {
-        return <span className="text-xs text-muted-foreground">—</span>;
-      }
-      return (
-        <span
-          className="text-xs text-rose-600 dark:text-rose-400"
-          title={t('accounts.badgeNeedsReloginTitle')}
-        >
-          {t('accounts.badgeNeedsRelogin')}
-        </span>
-      );
-||||||| 9b6c8f0
-  function renderCredits(a: Account) {
-    // 「需重登」优先于任何余额：实时值可能是失效前查到的旧数，单账号刷新失败
-    // 时也不会被删掉；继续展示数字会让人以为账号还能用（2026-11-28 审查）。
-    if (a.needs_relogin) {
-      if (availabilityOf(a) !== 'needsRelogin') {
-        return <span className="text-xs text-muted-foreground">—</span>;
-      }
-      return (
-        <span
-          className="text-xs text-rose-600 dark:text-rose-400"
-          title={t('accounts.badgeNeedsReloginTitle')}
-        >
-          {t('accounts.badgeNeedsRelogin')}
-        </span>
-      );
-=======
   function renderBalance(a: Account) {
     // 认证失效后旧快照与实时余额都不可信，具体原因已由状态徽章说明。
-    if (sessionInvalid(a) || isAccountAmbiguous(a) || confirmingLogins.has(a.uid)) {
+    if (a.session_review || a.session_restricted || sessionInvalid(a) || isAccountAmbiguous(a) || confirmingLogins.has(a.uid)) {
       return <span className="text-xs text-muted-foreground">—</span>;
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
     }
     const live = creditMatchesAccount(a, creditsMeta[a.uid]) ? liveCredits[a.uid] : undefined;
     const value = accountBalance(a, liveCredits);
@@ -1825,14 +1692,14 @@ export default function AccountsPage() {
     // 让用户可明确撤下固定账号，登录和启停仍是两个独立动作。
     const restricted = isAccountBanned(a);
     const invalid = sessionInvalid(a);
-    const protectedHold = restricted || invalid;
+    const protectedHold = restricted || invalid || a.session_review === true;
     const stopped = off || (autoDisabled && !protectedHold);
     const blockedEnable = stopped && (protectedHold || unavailable);
     const toggleHint = blockedEnable
       ? isAccountAmbiguous(a) ? t('creditQueue.reason.ambiguous')
         : unavailable ? t('accounts.realmUnavailableTitle')
         : restricted ? disabledHint(a) : t(availabilityTitleKey('needsRelogin', a) ?? 'accounts.badgeNeedsReloginTitle')
-      : stopped ? t('accounts.enableTitle') : t(protectedHold ? 'accounts.manualStopTitle' : 'accounts.disableTitle');
+      : stopped ? t('accounts.enableTitle') : values.pool?.full_pause_supported ? t('keys.runtimeOnlyChat') : t(protectedHold ? 'accounts.manualStopTitle' : 'accounts.disableTitle');
     const hasClearableState =
       a.cooling === true ||
       rateLimitedModels(a).length > 0 ||
@@ -1941,15 +1808,9 @@ export default function AccountsPage() {
             <Sparkles className="h-3.5 w-3.5" />
           </Button>
         )}
-<<<<<<< HEAD
-        {(!off || viaBit) && !a.session_restricted && (
-||||||| 9b6c8f0
-        {(!off || viaBit) && (
-=======
-        {!unavailable && (!off || viaBit) && (
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
+        {!unavailable && !restricted && (!off || viaBit) && (
           <>
-            <Button variant="ghost" size="icon" className="h-7 w-7 rounded-md" title={t('accounts.test')} disabled={busy}
+            <Button variant="ghost" size="icon" className="h-7 w-7 rounded-md" title={t('accounts.test')} disabled={busy || a.session_review}
               onClick={() => run(a.file, () => accountApi.test(a.file, groupId),
                                  t('accounts.testDone'))}>
               <Zap className="h-3.5 w-3.5" />
@@ -1961,20 +1822,10 @@ export default function AccountsPage() {
             </Button>
             {/* 单号刷新积分（issue #432）：账号多时只想更新这一个号的余额，
                 不必为它把整池都打一遍上游。 */}
-<<<<<<< HEAD
             <Button variant={a.session_review || a.needs_relogin ? 'outline' : 'ghost'}
               size="sm" className="h-7 gap-1 rounded-md px-2 text-xs"
               title={t('accounts.refreshOneCredits')} disabled={busy || creditsBusy}
-              onClick={() => void refreshOneCredits(a.file)}>
-||||||| 9b6c8f0
-            <Button variant="ghost" size="icon" className="h-7 w-7 rounded-md"
-              title={t('accounts.refreshOneCredits')} disabled={busy}
-              onClick={() => void refreshOneCredits(a.file)}>
-=======
-            <Button variant="ghost" size="icon" className="h-7 w-7 rounded-md"
-              title={t('accounts.refreshOneCredits')} disabled={busy || creditsBusy}
               onClick={() => void refreshCredits(true, a.file)}>
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
               <Coins className="h-3.5 w-3.5" />
               {(a.session_review || a.needs_relogin) && t('accounts.verifyBalance')}
             </Button>
@@ -2035,10 +1886,7 @@ export default function AccountsPage() {
             <FolderInput className="h-3.5 w-3.5" />
           </Button>
         )}
-<<<<<<< HEAD
         {!stopped && fullControl}
-||||||| 9b6c8f0
-=======
         {!unavailable && off && a.uid && !restricted && !creditQueryRestricted(a) && (invalid || paused || a.is_expired) && (
           <Button
             variant="ghost"
@@ -2055,7 +1903,6 @@ export default function AccountsPage() {
             <QrCode className="h-3.5 w-3.5" />
           </Button>
         )}
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
         <Button
           variant="ghost"
           size="icon"
@@ -2063,17 +1910,9 @@ export default function AccountsPage() {
             'h-7 w-7 rounded-md ' +
             (stopped ? 'text-emerald-600 hover:text-emerald-600' : 'text-amber-600 hover:text-amber-600')
           }
-<<<<<<< HEAD
-          title={isAccountBanned(a) ? t('accounts.bannedHint') : stopped ? t('accounts.enableTitle') : values.pool?.full_pause_supported ? t('keys.runtimeOnlyChat') : t('accounts.disableTitle')}
-          disabled={busy || isAccountBanned(a)}
-||||||| 9b6c8f0
-          title={isAccountBanned(a) ? t('accounts.bannedHint') : stopped ? t('accounts.enableTitle') : t('accounts.disableTitle')}
-          disabled={busy || isAccountBanned(a)}
-=======
           title={toggleHint}
           aria-label={toggleHint}
           disabled={busy || blockedEnable}
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
           onClick={() => run(
             a.file,
             () => accountApi.setDisabled(a.file, !stopped, groupId),

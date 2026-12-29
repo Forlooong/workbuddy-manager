@@ -86,7 +86,8 @@ class CreditCacheScopeTest(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse((await accounts.account_credits(self.filename, True, 1))['ok'])
         self.assertEqual(await self.read(2), (123, True))
         self.assertEqual(await self.read(2, True), (123, False))
-        self.assertTrue((await self.row(1))['needs_relogin'])
+        self.assertTrue((await self.row(1))['session_review'])
+        self.assertFalse((await self.row(1))['needs_relogin'])
         self.assertIsNone((await self.row(1))['credits'])
         self.assertFalse((await self.row(2))['needs_relogin'])
         self.assertEqual((await self.row(2))['credits'], 20)
@@ -109,11 +110,11 @@ class CreditCacheScopeTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.row(1))['needs_relogin'])
         with mock.patch.object(tencent, 'fetch_credits', self.real_fetch), \
                 mock.patch.object(tencent, '_account_http_client', self.restricted_client):
-            result = await accounts.refresh_all_credits(upstream_id=1, force=True, user={'role': 'admin'})
+            result = await accounts.refresh_all_credits(upstream_id=1, file=self.filename, force=True, user={'role': 'admin'})
             self.assertEqual(result['meta']['same']['auth_status'], 'account_restricted')
             self.assertIsNone(result['credits']['same'])
             self.assertFalse(credits.session_dead_since(all_scopes=True))
-            self.assertEqual(credits.session_dead_uids(self.a), {'same'})
+            self.assertEqual(credits.hold_kinds(self.a), {'same': 'restricted'})
             self.assertEqual((await self.row(2))['credits'], 20)
             self.mark(self.b)
             self.assertEqual(len(credits.session_dead_since(all_scopes=True)), 1)
@@ -135,6 +136,13 @@ class CreditCacheScopeTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(old['credits'])
         for private in ('7d76aea1', 'test-placeholder', 'orgA'):
             self.assertNotIn(private, repr((result, single, self.settings, self.logs, credits._restrictions)))
+        # Neither an automatic request nor batch refresh can clear a policy restriction.
+        self.fetch.reset_mock()
+        result = await accounts.refresh_all_credits(upstream_id=1, force=True, user={'role': 'admin'})
+        self.assertIsNone(result['credits']['same'])
+        self.fetch.assert_not_awaited()
+        self.assertEqual((await self.row(1))['auth_status'], 'account_restricted')
+        credits.credentials_changed('same', self.a)
         self.assertEqual(await self.read(1, True), (123, False))
         self.assertFalse((await self.row(1)).get('auth_status'))
         self.assertFalse((await self.row(1))['needs_relogin'])
@@ -145,7 +153,7 @@ class CreditCacheScopeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(old['auth_status'], 'account_restricted')
         self.assertTrue(old['disabled'])
 
-    async def test_temporary_policy_diagnosis_is_bound_to_credentials_and_does_not_extend_on_timeout(self):
+    async def test_policy_hold_survives_cache_timeout_and_is_bound_to_credentials(self):
         def merged():
             return wb2api.merge_pool_status([{'uid': 'same', 'file': self.filename}], {
                 'accounts': [{'uid': 'same', 'disabled': False, 'credits': 888}]}, self.a)[0]
@@ -159,10 +167,12 @@ class CreditCacheScopeTest(unittest.IsolatedAsyncioTestCase):
             self.fetch.return_value = (False, None, '查询异常: account_restricted', [])
             clock.time.return_value += credits.TTL_SECONDS - 1
             failure = await accounts.account_credits(self.filename, True, 1)
-            self.assertNotIn('auth_status', failure)
+            self.assertEqual(failure.get('auth_status'), 'account_restricted')
+            self.assertEqual(self.fetch.await_count, 1)
             self.assertEqual(merged()['auth_status'], 'account_restricted')
             clock.time.return_value += 2
-            self.assertEqual(merged()['credits'], 888)
+            self.assertIsNone(merged()['credits'])
+            self.assertEqual(credits.hold_kinds(self.a), {'same': 'restricted'})
             self.assertFalse(credits._restrictions)
             self.fetch.return_value = (False, None, '查询失败 account_restricted（HTTP 401）', [])
             await accounts.account_credits(self.filename, True, 1)
@@ -204,18 +214,19 @@ class CreditCacheScopeTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.read(1), (123, False))
         self.settings[credits._SESSION_DEAD_KEY] = {'same': time.time()}
         with mock.patch.object(config, 'AUTH_DIR', self.a):
-            self.assertTrue((await self.row(1))['needs_relogin'])
-            self.assertFalse((await self.row(2))['needs_relogin'])
-            self.assertTrue(credits.session_dead_uids(self.a / '..' / '1'))
+            self.assertTrue((await self.row(1))['session_review'])
+            self.assertFalse((await self.row(2))['session_review'])
+            self.assertEqual(credits.hold_kinds(self.a / '..' / '1'), {'same': 'legacy'})
             (self.b / self.filename).unlink()
             with mock.patch.object(db, 'move_account_added'), \
                     mock.patch.object(accounts.reload, 'request_reload_or_restart'):
                 await accounts.account_move(self.filename, {'to_upstream_id': 2}, 1)
-            self.assertFalse(credits.session_dead_uids())
-            self.assertTrue((await self.row(2))['needs_relogin'])
+            self.assertFalse(credits.hold_kinds())
+            self.assertTrue((await self.row(2))['session_review'])
             snap = credits.snapshot_entries(accounts=wb2api.list_auth_accounts(self.b), auth_dir=self.b)
             self.assertEqual(snap['accounts'][0]['credits'], 123)
-        self.assertEqual(credits.session_dead_uids(self.b), {'same'})
+        self.assertEqual(credits.hold_kinds(self.b), {'same': 'legacy'})
+        self.assertFalse(credits.session_dead_uids(self.b))
 
     async def test_manual_refresh_only_updates_the_matching_flat_file_and_session(self):
         for directory in (self.a, self.b):
@@ -461,7 +472,7 @@ class CreditCacheScopeTest(unittest.IsolatedAsyncioTestCase):
                     await finish.wait()
                     return True, 999, 'old', []
                 if rejected:
-                    return False, None, '查询失败 code=401', []
+                    return False, None, '查询失败 code=12153', []
                 return await self.lookup(auth)
 
             self.fetch.side_effect = lookup
@@ -483,6 +494,11 @@ class CreditCacheScopeTest(unittest.IsolatedAsyncioTestCase):
     async def test_reimport_drops_only_old_results_after_successful_write(self):
         # 已经发出的请求在导入之后才返回。不得用旧成功覆盖余额或把旧失败算在新账号上。
         self.mark(self.b)
+        path = self.a / self.filename
+        snapshot = json.loads(path.read_bytes())
+        clock = int(time.time()) - 60
+        snapshot['refresh_succeeded_at'] = clock
+        path.write_text(json.dumps(snapshot), encoding='utf-8')
         for reply in ((False, None, '查询失败 code=401', []),
                       (False, None, '查询失败 account_restricted（HTTP 401）', []),
                       (True, 999, 'ok', [])):
@@ -497,11 +513,15 @@ class CreditCacheScopeTest(unittest.IsolatedAsyncioTestCase):
             self.fetch.side_effect = delayed
             pending = asyncio.create_task(accounts.account_credits(self.filename, True, 1))
             await asyncio.wait_for(started.wait(), 2)
-            upload = mock.Mock(filename='account.json', read=mock.AsyncMock(
-                return_value=b'{"uid":"same","accessToken":"reimported-test"}'))
+            clock += 1
+            upload = mock.Mock(filename='account.json', read=mock.AsyncMock(return_value=json.dumps({
+                'uid': 'same', 'accessToken': 'reimported-test', 'refreshToken': 'rt',
+                'refresh_succeeded_at': clock, 'expires_at': clock + 3600}).encode()))
             with mock.patch.object(accounts.security, 'audit'), mock.patch.object(accounts, 'client_ip'), \
                     mock.patch.object(accounts.reload, 'request_reload_or_restart'):
-                result = await accounts.upload_accounts(mock.Mock(), [upload], 1, overwrite=True)
+                args = (mock.Mock(), [upload], 1, True, {'username': 'admin'})
+                preview = await accounts.upload_accounts(*args)
+                result = await accounts.upload_accounts(*args, confirmation=preview['confirmation'], trusted_source=True)
             self.assertEqual(len(result['overwritten']), 1)
             finish.set()
             self.assertFalse((await pending)['ok'])
@@ -527,14 +547,20 @@ class CreditCacheScopeTest(unittest.IsolatedAsyncioTestCase):
             clear.assert_called_once_with(self.groups[1], 'same')
         self.assertFalse(credits.session_dead_uids(self.a))
         self.assertEqual({'same'}, credits.session_dead_uids(self.b))
-        self.assertEqual(await self.read(2), (456, True))
+        self.assertEqual(credits.cached_credits('same', scope=credits._billing_scope(
+            {'realm': 'cn', 'domain': 'www.codebuddy.cn', 'enterprise_id': 'orgA'}, self.b))[1], 456)
+        masked = await accounts.refresh_all_credits(force=False, upstream_id=2, user={'role': 'viewer'})
+        self.assertIsNone(masked['credits']['same'])
         self.assertFalse(credits.cached_credits('same', scope=credits._billing_scope(login, self.a)))
         self.mark(self.a)
         with mock.patch.object(accounts.reload, 'request_restart'):
             await accounts.account_delete(self.filename, 1)
         self.assertFalse(credits.session_dead_uids(self.a))
         self.assertEqual({'same'}, credits.session_dead_uids(self.b))
-        self.assertEqual(await self.read(2), (456, True))
+        self.assertEqual(credits.cached_credits('same', scope=credits._billing_scope(
+            {'realm': 'cn', 'domain': 'www.codebuddy.cn', 'enterprise_id': 'orgA'}, self.b))[1], 456)
+        masked = await accounts.refresh_all_credits(force=False, upstream_id=2, user={'role': 'viewer'})
+        self.assertIsNone(masked['credits']['same'])
         self.assertEqual(credits._load_snapshot()['same']['credits'], 456)
 
     async def test_switch_groups_and_refresh_without_cross_charging(self):

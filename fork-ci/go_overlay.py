@@ -18,7 +18,7 @@ REQUIRED = {
     'pool': ('TestGateway401BackoffAndRecovery', 'TestGateway401PersistAndBoundaries',
              'TestGateway401Window', 'TestGateway401ConcurrentRestart', 'TestFullPauseIndependent',
              'TestSharedPoolOptIn', 'TestSharedPoolReload', 'TestSharedPoolConflicts',
-             'TestSharedPoolLoginHold', 'TestSharedPoolWatch'),
+             'TestSharedPoolLoginHold', 'TestSharedPoolWatch', 'TestDelayed401AfterAccountReplacement'),
     'server': ('TestGateway401Pool', 'TestGateway401Boundaries', 'TestGateway401ObservedPrefix',
                'TestGateway401Sanitized', 'TestGateway401InFlight', 'TestGateway401SingleRecovery',
                'TestChatSessionDeadDisables', 'TestTaskCoordination'),
@@ -75,13 +75,11 @@ def prepare_go(src):
     env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
     env['GIT_CEILING_DIRECTORIES'] = str(src.resolve().parent)
     apply = ['git', '-c', 'core.autocrlf=false', 'apply', '--whitespace=error']
-    patched = pristine
-    for name in ('gateway401.patch', 'tasks429.patch', 'runtime.patch', 'shared_pool.patch'):
-        patch = HERE / name
-        subprocess.run([*apply, '--check', patch], cwd=src, env=env, check=True)
-        subprocess.run([*apply, patch], cwd=src, env=env, check=True)
-        previous, patched = patched, tree_id(src)
-        require(patched != previous, f'{name} was not applied')
+    patch = HERE / 'go.patch'
+    subprocess.run([*apply, '--check', patch], cwd=src, env=env, check=True)
+    subprocess.run([*apply, patch], cwd=src, env=env, check=True)
+    patched = tree_id(src)
+    require(patched != pristine, 'Go patch was not applied')
 
     # Bind the runtime to the exact patched tree, excluding the stamp itself.
     code = src / 'internal/server/coordination.go'

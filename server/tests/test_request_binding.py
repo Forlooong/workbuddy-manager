@@ -162,7 +162,8 @@ class PostParamLocationAuditTest(unittest.TestCase):
     # 允许使用 query 参数的 POST 端点（前端必须相应发 query）
     ALLOWED_QUERY_POSTS = {
         # 单账号刷新（issue #432）按 `?file=` 指定账号；不传 = 整池。
-        '/api/accounts/refresh-credits': {'force', 'upstream_id', 'file'},
+        '/api/accounts/refresh-credits': {'force', 'upstream_id', 'file', 'dashboard'},
+        '/api/accounts/{filename}/full-pause': {'upstream_id'},
         # realm / region / uid 都同时接受 query（旧调用方）与 JSON body（前端），
         # 声明成 Query 只是保留兼容；前端一律发 body。
         '/api/auth/start': {'realm', 'region', 'uid', 'upstream_id'},

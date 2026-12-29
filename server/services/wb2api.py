@@ -21,18 +21,12 @@ from stat import S_ISREG
 from urllib.parse import quote
 
 from .. import config
-<<<<<<< HEAD
 from ..custom import task_gate
-from .filelock import file_lock, upstream_config_lock
-||||||| 9b6c8f0
-from .filelock import file_lock, upstream_config_lock
-=======
 from .creditreserve import (
     CREDIT_RESERVE_CONFLICT, CreditReserveConflict, conflicted_uids, load_account_json,
     validate_credit_reserve,
 )
 from .filelock import account_mutation_lock, upstream_config_lock
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 from . import realm as _realm
 from .errtext import err_text
 from .realm import supports_checkin
@@ -600,27 +594,20 @@ def merge_pool_status(accounts: list[dict], status: dict,
                 conflicts.add(uid)
             versions[realm] = item
 
-<<<<<<< HEAD
-    from . import credits as balances
-    from ..custom import billing_observation
-    dead = _session_dead_cached()
-    holds = balances.hold_kinds()
-    history = billing_observation.history()
-||||||| 9b6c8f0
-    dead = _session_dead_cached()
-=======
     # 有些旧网关只给 UID。目录里有多个版本或企业时，不应把这条状态分给所有人。
     owners: dict[str, set[tuple[str, str]]] = {}
     for row in accounts:
         owners.setdefault(row['uid'], set()).add((
             row.get('realm') or 'cn', str(row.get('enterprise_id') or '')))
 
-    from .credits import billing_restricted, session_scope
+    from .credits import billing_restricted, session_scope, hold_kinds
+    from ..custom import billing_observation
+    holds = hold_kinds(auth_dir)
+    history = billing_observation.history()
     # 要实际发送请求的批次可传刚核对过凭证代次的记录，不复用列表展示的短缓存。
     dead = _session_dead_cached(auth_dir) if session_dead is None else session_dead
     owner = session_scope(auth_dir)
     inactive_auth = (status or {}).get('inactive_auth')
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
     for a in accounts:
         uid = a['uid']
         versions = pool.get(uid, {})
@@ -642,21 +629,6 @@ def merge_pool_status(accounts: list[dict], status: dict,
             # 网关仍在热加载，暂时不能把上一次登录的拒绝或余额归给新凭证。
             p = None
         a['in_pool'] = p is not None
-<<<<<<< HEAD
-        uid = a['uid']
-        kind = holds.get(uid)
-        a['needs_relogin'] = uid in dead
-        a['session_review'] = kind in ('gateway', 'legacy')
-        a['session_restricted'] = kind == 'restricted'
-        a['billing_events'] = billing_observation.recent(uid, history)
-        if a['needs_relogin'] or kind:
-||||||| 9b6c8f0
-        # 登录态失效（issue #490）：单独给一个布尔字段，前端据此渲染「需重登」。
-        # 不能只塞中文 invalid_reason —— 前端原来只在「未加载」分支用它，
-        # 池内账号看到的是「在线」+ 积分空白的误导组合。
-        a['needs_relogin'] = a['uid'] in dead
-        if a['needs_relogin']:
-=======
         # 面板先读本地文件，上游重启后可能才读到新的开关。任一端尚未放行时都不能
         # 使用该凭证。这里不改停用、冷却或登录失败记录，恢复时重新合并。
         was_unavailable = a.get('realm_unavailable') is True
@@ -692,6 +664,11 @@ def merge_pool_status(accounts: list[dict], status: dict,
             a['credits'] = None
         restricted = (bool(p and is_account_banned(p)) or inactive == 'account_restricted'
                       or billing_restricted(a, auth_dir, owner=owner))
+        held = holds.get(uid) if len(owners[uid]) == 1 else None
+        restricted = restricted or held == 'restricted'
+        a['session_restricted'] = restricted
+        a['session_review'] = not restricted and held in ('legacy', 'gateway')
+        a['billing_events'] = billing_observation.recent(uid, history, auth_dir)
         if restricted:
             a['auth_status'] = 'account_restricted'
             a['credits'] = None
@@ -708,18 +685,12 @@ def merge_pool_status(accounts: list[dict], status: dict,
             if not a.get('invalid_reason'):
                 a['invalid_reason'] = _REALM_REASON
                 a['invalid_reason_code'] = 'realm_unavailable'
+        if a['session_review']:
+            a['credits'] = None
         if a['needs_relogin']:
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
             a['credits'] = None
             if not a.get('invalid_reason'):
-<<<<<<< HEAD
-                a['invalid_reason'] = ('上游明确限制该账号' if a['session_restricted'] else
-                                       '登录状态待核验' if a['session_review'] else '登录态失效，请重新登录')
-||||||| 9b6c8f0
-                a['invalid_reason'] = '登录态失效（连续被上游拒绝），请检查令牌或重新登录'
-=======
                 a['invalid_reason'] = _RELOGIN_REASON
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
         if not p:
             # 上游未返回该账号：可能刚添加尚未重载，也可能上游根本没加载成功。
             # 保持其余字段为 None（前端据此单独展示，而不是当成「在线」）。
@@ -736,15 +707,9 @@ def merge_pool_status(accounts: list[dict], status: dict,
             continue
         credits = p.get('credits')
         # 登录态失效时上游那份 credits 也是旧快照，不能覆盖掉上面刚置的空值。
-<<<<<<< HEAD
-        if not a['needs_relogin'] and not kind:
-||||||| 9b6c8f0
-        if not a['needs_relogin']:
-=======
-        if a.get('auth_status') or unavailable:
+        if a.get('auth_status') or unavailable or a['session_review']:
             a['credits'] = None
         elif not a['needs_relogin']:
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
             a['credits'] = int(credits) if isinstance(credits, (int, float)) else None
         a['cooling'] = bool(p.get('cooling'))
         # 冷却剩余秒数：上游状态机给的是权威值（可能是它解析出的「上游重置时刻」，
@@ -844,7 +809,7 @@ def delete_auth_account(filename: str, auth_dir: Path | None = None) -> bool:
     return delete_auth_account_uid(filename, auth_dir) is not None
 
 
-def move_auth_account(filename: str, src_dir: Path, dst_dir: Path) -> tuple[str, dict]:
+def move_auth_account(filename: str, src_dir: Path, dst_dir: Path, *, expected_uid: str | None = None) -> tuple[str, dict]:
     """在两个目录的续期锁内选择实际形态并移动，目标的两种文件名均不能覆盖。"""
     sources = _account_paths(filename, src_dir)
     targets = _account_paths(filename, dst_dir)
@@ -863,6 +828,16 @@ def move_auth_account(filename: str, src_dir: Path, dst_dir: Path) -> tuple[str,
             if os.path.lexists(path):
                 raise FileExistsError(f'目标分组里已有同名文件 {path.name}，请先核对，避免覆盖凭据')
         source = present[0]
+        from ..custom import shared_pool
+        from .tencent import find_auth_file_for_uid
+        row = _account_metadata(source)
+        moving = str((row.get('account') or {}).get('uid') or row.get('uid') or '')
+        if expected_uid is not None and moving != expected_uid:
+            raise FileExistsError('账号已变更，请刷新后重试')
+        if peers := shared_pool.peers(dst_dir, for_write=True):
+            if not moving or any(find_auth_file_for_uid(moving, path)
+                                 for path in (dst_dir, *peers) if path != src_dir):
+                raise FileExistsError('共享池已有该账号或无法确认身份')
         destination = dst_dir / source.name
         shutil.move(str(source), str(destination))
         return destination.name, _account_metadata(destination)

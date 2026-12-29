@@ -33,15 +33,9 @@ import logging
 import time
 import uuid
 
-<<<<<<< HEAD
+import httpx
 from fastapi import APIRouter, Depends, Request
 from ..custom import credit_hold, stream_result
-||||||| 9b6c8f0
-from fastapi import APIRouter, Request
-=======
-import httpx
-from fastapi import APIRouter, Request
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from .. import config, iputil, keysvc, upstreamsvc
@@ -1299,16 +1293,8 @@ async def messages(request: Request):
         diagnostic = gateway._upstream_diagnostic(exc, upstream)
         await stream_result.close(client)
         latency = int((time.time() - started) * 1000)
-<<<<<<< HEAD
         gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, True, stream_outcome=stream_result.exception_result(exc),
-                        account_expected=gateway._account_expected_after_error(exc), protocol='anthropic')
-||||||| 9b6c8f0
-        gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, True,
-                        account_expected=gateway._account_expected_after_error(exc), protocol='anthropic')
-=======
-        gateway._record(key, ip, model, mapped or '', 502, 0, 0, latency, ua, diagnostic, True,
                         account_expected=backfill and gateway._account_expected_after_error(exc), protocol='anthropic')
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
         return _err(gateway._UPSTREAM_UNAVAILABLE, 502, 'api_error')
 
     status_code = resp.status_code
@@ -1482,16 +1468,13 @@ async def messages(request: Request):
             for event in translator.finish(None, force=True):
                 client_stream.feed(event.decode('utf-8', 'ignore'))
                 yield event
-<<<<<<< HEAD
+        except (httpx.HTTPError, OSError) as exc:
+            observed.failure = stream_result.exception_result(exc)
+            error_text = '上游响应读取失败'
+            raise
         except Exception as exc:
             observed.failure = stream_result.exception_result(exc)
             raise
-||||||| 9b6c8f0
-=======
-        except (httpx.HTTPError, OSError):
-            error_text = '上游响应读取失败'
-            raise
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
         except (asyncio.CancelledError, GeneratorExit):
             # 客户端断开：Starlette 取消响应任务（CancelledError），或流被提前
             # aclose（GeneratorExit）。都不是上游故障，而是客户端先走了。
@@ -1516,35 +1499,15 @@ async def messages(request: Request):
                     usage=usage, first_token=first_token_ms, first_frame=first_frame_ms,
                     effort=effort, protocol='anthropic', **account_fields,
                 )
-<<<<<<< HEAD
                 if trace_id is not None:
                     tap_svc.capture(
                         body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                        path='/v1/messages', protocol='anthropic', status=status_code,
+                        path='/v1/messages', protocol='anthropic', status=log_status,
                         latency_ms=latency, first_token_ms=first_token_ms, stream=True,
                         text=raw_stream.text(), usage=usage, error=error_text,
                         upstream_body=payload, upstream_headers=up_headers,
                         trace_id=trace_id, client_response=client_stream.text() or None,
                     )
-||||||| 9b6c8f0
-                tap_svc.capture(
-                    body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                    path='/v1/messages', protocol='anthropic', status=status_code,
-                    latency_ms=latency, first_token_ms=first_token_ms, stream=True,
-                    text=raw_stream.text(), usage=usage, error=error_text,
-                    upstream_body=payload, upstream_headers=up_headers,
-                    trace_id=trace_id, client_response=client_stream.text() or None,
-                )
-=======
-                tap_svc.capture(
-                    body=client_body, headers=request.headers.items(), key=key, ua=ua,
-                    path='/v1/messages', protocol='anthropic', status=log_status,
-                    latency_ms=latency, first_token_ms=first_token_ms, stream=True,
-                    text=raw_stream.text(), usage=usage, error=error_text,
-                    upstream_body=payload, upstream_headers=up_headers,
-                    trace_id=trace_id, client_response=client_stream.text() or None,
-                )
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 
     return stream_result.ObservedResponse(
         gen(), observed, resp, client, cancelled_before_stream,

@@ -20,19 +20,11 @@ from fastapi import APIRouter, Depends, Request
 from ..custom import credit_hold, stream_result
 from fastapi.responses import JSONResponse, StreamingResponse
 
-<<<<<<< HEAD
-from .. import config, db, iputil, keysvc, upstreamsvc
-from ..services import grouppool, imagebudget, modelcatalog, modelmap, tap as tap_svc, tencent, upstreamtimeout
-from ..custom import daily_credit, large_payload
-||||||| 9b6c8f0
-from .. import config, db, iputil, keysvc, upstreamsvc
-from ..services import grouppool, imagebudget, modelcatalog, modelmap, tap as tap_svc, tencent, upstreamtimeout
-=======
 from .. import config, db, iputil, keysvc, logsafe, upstreamsvc
 from ..services import upstreamerrors
 from ..services.streamdecode import decoder as _sse_decoder
 from ..services import grouppool, imagebudget, modelcatalog, modelmap, modelpromotions, spendguard, tap as tap_svc, tencent, upstreamtimeout
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
+from ..custom import daily_credit, large_payload
 from ..config import _env_int
 from ..routers.security import get_config as get_security_config
 
@@ -191,35 +183,9 @@ def _http_failure(resp, data: object, text: str | None = None) -> _UpstreamFailu
                 missing['error']['message'] = '11102: service info not found'
                 text = json.dumps(missing)
             return _UpstreamFailure(404, missing, text, {})
-<<<<<<< HEAD
-    headers: dict[str, str] = {}
-    if status == 429:
-        supplied = str((getattr(resp, 'headers', None) or {}).get('retry-after', '')).strip()
-        seconds = int(supplied) if re.fullmatch(r'[0-9]{1,5}', supplied) else 0
-        if not 0 < seconds <= 86400:
-            seconds = _retry_after_seconds(text)
-        headers = _retry_after_header(seconds) or {}
-    elif status == 503 and isinstance(data, dict):
-        error = data.get('error')
-        if isinstance(error, dict) and error.get('code') in (
-                'upstream_gateway_paused', 'upstream_gateway_unauthorized',
-                'upstream_authorization_failed'):
-            supplied = str((getattr(resp, 'headers', None) or {}).get('retry-after', '')).strip()
-            if re.fullmatch(r'[0-9]{1,5}', supplied) and 0 < int(supplied) <= 86400:
-                headers['Retry-After'] = str(int(supplied))
-||||||| 9b6c8f0
-    headers: dict[str, str] = {}
-    if status == 429:
-        supplied = str((getattr(resp, 'headers', None) or {}).get('retry-after', '')).strip()
-        seconds = int(supplied) if re.fullmatch(r'[0-9]{1,5}', supplied) else 0
-        if not 0 < seconds <= 86400:
-            seconds = _retry_after_seconds(text)
-        headers = _retry_after_header(seconds) or {}
-=======
     if sensitive:
         data = _redacted_failure(text)
         text = json.dumps(data)
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
     return _UpstreamFailure(status, data, text, headers)
 
 
@@ -812,13 +778,7 @@ def _account_fields(resp: object, failure: _UpstreamFailure | None = None, *, ba
 
 
 @db.recording_usage()
-<<<<<<< HEAD
-def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, first_frame: int | None = None, usage: dict | None = None, effort: str | None = None, account: str | None = None, account_expected: bool = True, protocol: str = 'chat', task_id: str | None = None, task_status: str | None = None, settled: bool | None = None, count_usage: bool = False, stream_outcome: str | None = None) -> None:
-||||||| 9b6c8f0
-def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, first_frame: int | None = None, usage: dict | None = None, effort: str | None = None, account: str | None = None, account_expected: bool = True, protocol: str = 'chat', task_id: str | None = None, task_status: str | None = None, settled: bool | None = None, count_usage: bool = False) -> None:
-=======
-def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, first_frame: int | None = None, usage: dict | None = None, effort: str | None = None, account: str | None = None, account_expected: bool = True, protocol: str = 'chat', task_id: str | None = None, task_status: str | None = None, settled: bool | None = None, count_usage: bool = False, search_realm: str = '') -> None:
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
+def _record(key: dict | None, ip: str, model: str, mapped: str, status: int, pt: int, ct: int, latency: int, ua: str | None, error: str | None, stream: bool, *, credit: float | None = None, first_token: int | None = None, first_frame: int | None = None, usage: dict | None = None, effort: str | None = None, account: str | None = None, account_expected: bool = True, protocol: str = 'chat', task_id: str | None = None, task_status: str | None = None, settled: bool | None = None, count_usage: bool = False, search_realm: str = '', stream_outcome: str | None = None) -> None:
     """记录调用日志与用量。
 
     credit 为上游返回的真实扣费（usage.credit）。None 表示上游没给，
@@ -1159,11 +1119,6 @@ def _upstream_for(key: dict | None, *, ip: str, model: str, mapped: str,
         return None, _oai_error(exc.public_message, 503, 'api_error', 'upstream_unavailable')
 
 
-<<<<<<< HEAD
-def _scan_sse(pending: str, usage: dict, observed=None) -> tuple[str, bool]:
-||||||| 9b6c8f0
-def _scan_sse(pending: str, usage: dict) -> tuple[str, bool]:
-=======
 def _stream_event_error(obj: dict) -> dict | None:
     """识别开流后的 OpenAI 错误和上游业务帧。普通 choices 的文字或工具参数不参与判断。"""
     if obj.get('choices'):
@@ -1212,8 +1167,7 @@ def _stream_log_result(status: int, error: str | None, event: dict | None,
     return result, json.dumps(detail, ensure_ascii=False, separators=(',', ':'))
 
 
-def _scan_sse(pending: str, usage: dict, errors: list[dict] | None = None) -> tuple[str, bool]:
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
+def _scan_sse(pending: str, usage: dict, errors: list[dict] | None = None, observed=None) -> tuple[str, bool]:
     """扫描 SSE 文本片段：提取 usage，并判断是否已出现首个正文。
 
     返回 (未处理完的残留缓冲, 本次是否见到正文 delta)。
@@ -1237,14 +1191,10 @@ def _scan_sse(pending: str, usage: dict, errors: list[dict] | None = None) -> tu
             continue
         if not isinstance(obj, dict):
             continue
-<<<<<<< HEAD
         if observed:
             observed.frame(obj)
-||||||| 9b6c8f0
-=======
         if errors is not None and not errors and (err := _stream_event_error(obj)):
             errors.append(err)
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
         if isinstance(obj.get('usage'), dict):
             usage.update(obj['usage'])
         choices = obj.get('choices')
@@ -1854,8 +1804,8 @@ async def _chat(request: Request, upstream_path: str):
             failure = _http_failure(resp, data)
             if failure and failure.body is not data:
                 data, usage = failure.body, {}
-            pt = int(usage.get('prompt_tokens') or 0)
-            ct = int(usage.get('completion_tokens') or 0)
+            pt = stream_result.tokens(usage.get('prompt_tokens'))
+            ct = stream_result.tokens(usage.get('completion_tokens'))
             error = failure.text[:500] if failure else None
             rec_status = failure.status if failure else resp.status_code
             _record(
@@ -1906,16 +1856,8 @@ async def _chat(request: Request, upstream_path: str):
         diagnostic = _upstream_diagnostic(exc, upstream)
         await stream_result.close(client)
         latency = int((time.time() - started) * 1000)
-<<<<<<< HEAD
         _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, diagnostic, True, stream_outcome=stream_result.exception_result(exc), effort=effort,
-                account_expected=_account_expected_after_error(exc))
-||||||| 9b6c8f0
-        _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, diagnostic, True, effort=effort,
-                account_expected=_account_expected_after_error(exc))
-=======
-        _record(key, ip, requested_model or '', mapped or '', 502, 0, 0, latency, ua, diagnostic, True, effort=effort,
                 account_expected=backfill and _account_expected_after_error(exc))
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
         return _unavailable_response()
 
     status_code = resp.status_code
@@ -2005,34 +1947,23 @@ async def _chat(request: Request, upstream_path: str):
                                   % idle_limit)
                     break
                 pending += piece
-<<<<<<< HEAD
-                pending, saw_content = _scan_sse(pending, usage, observed)
-                if len(pending) > _FIRST_FRAME_BUF_MAX * 8:
-                    observed.failure = 'interrupted'
-                    pending = ""
-||||||| 9b6c8f0
-                pending, saw_content = _scan_sse(pending, usage)
-=======
-                pending, saw_content = _scan_sse(pending, usage, stream_errors)
+                pending, saw_content = _scan_sse(pending, usage, stream_errors, observed)
                 if len(pending) > 8 * 1024 * 1024:
+                    observed.failure = 'interrupted'
                     error_text = '上游响应异常：数据流缺少分隔'
                     break
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
                 if saw_content and first_token_ms is None:
                     first_token_ms = int((time.time() - started) * 1000)
                 yield chunk
-<<<<<<< HEAD
+            else:
+                _scan_sse(pending + decoder.decode(b'', final=True) + '\n', usage, stream_errors, observed)
+        except (httpx.HTTPError, OSError) as exc:
+            observed.failure = stream_result.exception_result(exc)
+            error_text = '上游响应读取失败'
+            raise
         except Exception as exc:
             observed.failure = stream_result.exception_result(exc)
             raise
-||||||| 9b6c8f0
-=======
-            else:
-                _scan_sse(pending + decoder.decode(b'', final=True) + '\n', usage, stream_errors)
-        except (httpx.HTTPError, OSError):
-            error_text = '上游响应读取失败'
-            raise
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
         except (asyncio.CancelledError, GeneratorExit):
             # 客户端断开：Starlette 取消响应任务（CancelledError），或流被提前
             # aclose（GeneratorExit）。两者都不是上游故障，而是客户端先走了
@@ -2056,17 +1987,9 @@ async def _chat(request: Request, upstream_path: str):
                 pt = stream_result.tokens(usage.get('prompt_tokens'))
                 ct = stream_result.tokens(usage.get('completion_tokens'))
                 _record(
-<<<<<<< HEAD
-                    key, ip, requested_model or '', mapped or '', status_code, pt, ct,
-                    latency, ua, error_text, True,
-                    stream_outcome=observed.result(error_text, _usage_credit(usage)), usage=usage,
-||||||| 9b6c8f0
-                    key, ip, requested_model or '', mapped or '', status_code, pt, ct,
-                    latency, ua, error_text, True, usage=usage,
-=======
                     key, ip, requested_model or '', mapped or '', log_status, pt, ct,
                     latency, ua, error_text, True, usage=usage,
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
+                    stream_outcome=observed.result(error_text, _usage_credit(usage)),
                     first_token=first_token_ms, first_frame=first_frame_ms, effort=effort,
                     **account_fields,
                 )

@@ -16,12 +16,8 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from . import config
-<<<<<<< HEAD
 from .custom import credit_schema
-||||||| 9b6c8f0
-=======
 from .logsafe import has_credentials, redact_log_error, redact_log_text
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 
 logger = logging.getLogger('workbuddy.db')
 

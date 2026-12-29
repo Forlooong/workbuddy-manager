@@ -390,29 +390,13 @@ export default function DashboardPage() {
   /** 同档可能有不同处理办法，例如「账号被封禁」和「已禁用」不能共用一条提示。 */
   const {availability, statusBadges} = useMemo(() => {
     const counts: Record<AvailabilityTier, number> = {
-<<<<<<< HEAD
       disabled: 0, disabledByPanel: 0, manualDisabled: 0, needsRelogin: 0, sessionReview: 0, riskPaused: 0,
-      expired: 0, unknown: 0, cooling: 0,
-||||||| 9b6c8f0
-      disabled: 0, disabledByPanel: 0, manualDisabled: 0, needsRelogin: 0, riskPaused: 0,
-      expired: 0, unknown: 0, cooling: 0,
-=======
-      disabled: 0, disabledByPanel: 0, manualDisabled: 0, needsRelogin: 0, riskPaused: 0,
       realmUnavailable: 0, creditRestricted: 0, expired: 0, unknown: 0, cooling: 0,
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
       neverSucceeded: 0, notLoaded: 0, online: 0,
     };
     const order: AvailabilityTier[] = [
-<<<<<<< HEAD
-      'online', 'notLoaded', 'cooling', 'neverSucceeded', 'sessionReview', 'needsRelogin', 'disabled',
-      'riskPaused', 'expired', 'unknown', 'manualDisabled', 'disabledByPanel',
-||||||| 9b6c8f0
-      'online', 'notLoaded', 'cooling', 'neverSucceeded', 'needsRelogin', 'disabled',
-      'riskPaused', 'expired', 'unknown', 'manualDisabled', 'disabledByPanel',
-=======
-      'online', 'realmUnavailable', 'notLoaded', 'cooling', 'neverSucceeded', 'needsRelogin', 'disabled',
+      'online', 'realmUnavailable', 'notLoaded', 'cooling', 'neverSucceeded', 'sessionReview', 'needsRelogin', 'disabled',
       'creditRestricted', 'riskPaused', 'expired', 'unknown', 'manualDisabled', 'disabledByPanel',
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
     ];
     const badges = new Map<string, {tier: AvailabilityTier; label: string; title: string | null; count: number}>();
     for (const a of scoped) {
@@ -446,35 +430,15 @@ export default function DashboardPage() {
    */
   const unusable = availability.realmUnavailable + availability.notLoaded + availability.disabled
     + availability.neverSucceeded + availability.cooling
-<<<<<<< HEAD
-    + availability.sessionReview + availability.needsRelogin + availability.riskPaused;
-||||||| 9b6c8f0
-    + availability.needsRelogin + availability.riskPaused;
-=======
-    + availability.needsRelogin + availability.riskPaused + availability.creditRestricted;
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
+    + availability.sessionReview + availability.needsRelogin + availability.riskPaused + availability.creditRestricted;
 
   // 「需重登」的 JWT 往往还没过期，但账号实际已不可用：不能算进有效账号，
   // 否则卡片会显示「全部正常」而同一页快照标着「需重登」。
-<<<<<<< HEAD
-  const valid = scoped.filter(
-    (a) => a.expires_at > 0 && !a.is_expired && !a.needs_relogin && !a.session_review && !a.session_restricted,
-||||||| 9b6c8f0
-  const valid = scoped.filter(
-    (a) => a.expires_at > 0 && !a.is_expired && !a.needs_relogin,
-=======
-  const routable = scoped.filter((a) => !isRealmUnavailable(a));
+  const routable = scoped.filter((a) => !isRealmUnavailable(a) && !a.session_review && !a.session_restricted);
   const valid = routable.filter(
     (a) => a.expires_at > 0 && !a.is_expired && !sessionInvalid(a),
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
   ).length;
-<<<<<<< HEAD
-  const unknownExpiry = scoped.filter((a) => !(a.expires_at > 0) && !a.needs_relogin && !a.session_review && !a.session_restricted).length;
-||||||| 9b6c8f0
-  const unknownExpiry = scoped.filter((a) => !(a.expires_at > 0) && !a.needs_relogin).length;
-=======
   const unknownExpiry = routable.filter((a) => !(a.expires_at > 0) && !sessionInvalid(a)).length;
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
   const abnormal = scoped.length - valid - unknownExpiry;
   const validTone = unusable || abnormal ? 'warning' : unknownExpiry || availability.unknown ? 'neutral' : 'success';
   const expiring = routable.filter((a) =>
@@ -695,7 +659,7 @@ export default function DashboardPage() {
                   <span className="text-xs font-medium tracking-normal text-muted-foreground">
                     {t('dashboard.unavailableCredits')}: {creditTotals.known ? fmtNumber(creditTotals.unavailable) : '—'}
                   </span>
-                  {creditTotals.known > 0 && scoped.some((a) => creditsMeta[a.uid]?.cached && accountBalance(a, liveCredits) != null) && (
+                  {creditTotals.known > 0 && scoped.some((a) => creditsMeta[a.creditKey]?.cached && accountBalance(a, liveCredits) != null) && (
                     <span className="text-xs text-muted-foreground">{t('accounts.snapshotWindow')}</span>
                   )}
                   {creditTotals.unknown > 0 && (

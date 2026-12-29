@@ -25,13 +25,9 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 
 from .. import config
-<<<<<<< HEAD
-from ..custom import billing_observation, task_gate
-||||||| 9b6c8f0
-=======
+from ..custom import billing_observation, shared_pool, task_gate
 from ..logsafe import redact_log_text
 from . import checkinstatus, resourcesummary, spendbalance, spendguard, upstreamerrors
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 from .realm import (
     CN,
     GLOBAL,
@@ -850,17 +846,18 @@ def write_auth_file(account: dict, auth_dir: Path | None = None,
     if not re.fullmatch(r'[0-9A-Za-z_-]{1,80}', uid):
         raise ValueError(f'账号 uid 形态异常，已拒绝写入（{uid[:40]!r}）')
     base = auth_dir or config.AUTH_DIR
-    from ..custom import shared_pool
-    if shared_pool.peers(base):
-        with file_lock(config.AUTH_DIR / ('.shared-' + uid)):
-            if any(find_auth_file_for_uid(uid, peer) for peer in shared_pool.peers(base)):
-                raise ValueError('共享池中的另一分组已存在此账号，请在原分组重登或移动账号')
-            return _write_checked(account, base, uid, allow_overwrite)
-    return _write_checked(account, base, uid, allow_overwrite)
-
-
-def _write_checked(account: dict, base: Path, uid: str, allow_overwrite: bool) -> tuple[str, bool]:
     base.mkdir(parents=True, exist_ok=True)
+    peers = shared_pool.peers(base, for_write=True)
+    if peers:
+        with file_lock(config.AUTH_DIR / ('.shared-' + uid)):
+            if any(find_auth_file_for_uid(uid, peer) for peer in peers):
+                raise ValueError('共享池中的另一分组已存在此账号，请在原分组重登或移动账号')
+            return _write_checked(account, base, uid, allow_overwrite, imported_device_token)
+    return _write_checked(account, base, uid, allow_overwrite, imported_device_token)
+
+
+def _write_checked(account: dict, base: Path, uid: str, allow_overwrite: bool,
+                   imported_device_token: str) -> tuple[str, bool]:
     # 先找「这个 uid 已经有的那份文件」：重登/重新导入要**就地改写**，不能在旁边
     # 再建一份规范名的新文件（同 uid 两份文件会让上游读哪份变成文件名排序的
     # 运气问题，见 find_auth_file_for_uid 的说明）。
@@ -1112,32 +1109,10 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
         async with _account_http_client(auth) as client:
             # 保护性暂停检查也可能等待网络。等待期间若已换号、重登或续期，
             # 不再把旧凭证发出去。响应回来后写入时还要在文件锁内复核一次。
-<<<<<<< HEAD
-            if '_refresh_file' in auth:
-                from . import wb2api
-                try:
-                    current = wb2api.read_account_file(*auth['_refresh_file'])
-                except (ValueError, OSError):
-                    return False, '无法确认当前账号凭证，未发送刷新请求', {}
-                if not same_credentials(current, auth):
-                    return False, '账号凭证已变更，请刷新列表后再试', {}
-            resp = await client.post(url, headers=headers)
-            billing_observation.observe(resp)
-||||||| 9b6c8f0
-            if '_refresh_file' in auth:
-                from . import wb2api
-                try:
-                    current = wb2api.read_account_file(*auth['_refresh_file'])
-                except (ValueError, OSError):
-                    return False, '无法确认当前账号凭证，未发送刷新请求', {}
-                if not same_credentials(current, auth):
-                    return False, '账号凭证已变更，请刷新列表后再试', {}
-            resp = await client.post(url, headers=headers)
-=======
             if problem := _refresh_source_problem(auth):
                 return False, f'{problem}，未发送刷新请求', {}
             resp = await client.post(url, headers=headers, follow_redirects=False)
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
+            billing_observation.observe(resp)
     except (httpx.LocalProtocolError, UnicodeEncodeError):
         # httpx 的请求头编码错误可能带完整的 header value。
         return False, '刷新请求头格式异常，请检查账号文件', {}
@@ -1173,21 +1148,6 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
 
     envelope = data if isinstance(data, dict) else {}
     code = str(envelope.get('code', '')).strip()
-<<<<<<< HEAD
-    if resp.status_code in (200, 400, 401) and (
-            code == '12153' or envelope.get('error') == 'invalid_grant'):
-        reason = '12153' if code == '12153' else 'invalid_grant'
-        return False, f'刷新凭证已被拒绝（HTTP {resp.status_code}，{reason}），请重新扫码或登录', {'session_rejected': True}
-    if resp.status_code == 401:
-        return False, '刷新请求被拒绝（HTTP 401），请稍后单独核验账号', {}
-||||||| 9b6c8f0
-    if resp.status_code in (200, 400, 401) and (
-            code == '12153' or envelope.get('error') == 'invalid_grant'):
-        reason = '12153' if code == '12153' else 'invalid_grant'
-        return False, f'刷新凭证已被拒绝（HTTP {resp.status_code}，{reason}），请重新扫码或登录', {'session_rejected': True}
-    if resp.status_code == 401:
-        return False, '刷新请求被拒绝（HTTP 401），请检查账号状态；持续失败时请重新扫码或登录', {}
-=======
     if envelope and not transient['retry_after']:
         # 认证网关也会把等待时间只放在 JSON 内，普通 401 不能忽略它。
         transient['retry_after'] = upstreamerrors.retry_seconds(headers, json.dumps(envelope)) or 0
@@ -1215,7 +1175,6 @@ async def refresh_token(auth: dict) -> tuple[bool, str, dict]:
         return False, f'刷新请求被拒绝（HTTP {resp.status_code}），请检查账号状态和上游服务', {
             **transient, 'auth_signal': signal,
         }
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
     if not 200 <= resp.status_code < 300:
         return False, f'刷新失败（HTTP {resp.status_code}），请检查上游服务和网络后再试', transient
     try:
@@ -1253,19 +1212,9 @@ def is_already_checkin_message(code: int, message: str = '') -> bool:
     return any(m in msg for m in _ALREADY_CHECKIN_MARKERS)
 
 
-<<<<<<< HEAD
-def _ensure_task_active(auth):
-    if isinstance(auth, dict):
-        directory = auth.get('_risk_auth_dir') or auth.get('_task_dir')
-        if directory and task_gate.paused(directory, auth.get('uid')):
-            raise RuntimeError('账号已完全暂停')
-
-
-@task_gate.coordinated('checkin')
-||||||| 9b6c8f0
-=======
 def _checkin_throttle(resp: httpx.Response) -> checkinstatus.Status:
     wait = upstreamerrors.retry_seconds(getattr(resp, 'headers', None), getattr(resp, 'text', ''))
+    task_gate.note_limit(wait)
     return checkinstatus.Status(429, '签到请求过于频繁，请稍后再试', ttl=max(wait or 0, 300))
 
 
@@ -1277,6 +1226,7 @@ async def _query_checkin_status(account: str | dict, realm: Realm, base: str) ->
         async with _account_http_client(auth) as client:
             headers = checkin_headers(realm, account)
             headers['Cache-Control'] = 'no-cache, no-store'
+            _ensure_task_active(account)
             resp = await client.post(base + path, json={}, headers=headers, follow_redirects=False)
         signal = _response_auth_signal(resp)
         if signal:
@@ -1372,7 +1322,14 @@ async def checkin_status(account: dict, realm: Realm = CN) -> dict:
     return status.public()
 
 
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
+def _ensure_task_active(auth):
+    if isinstance(auth, dict):
+        directory = auth.get('_risk_auth_dir') or auth.get('_task_dir')
+        if directory and task_gate.paused(directory, auth.get('uid')):
+            raise RuntimeError('账号已完全暂停')
+
+
+@task_gate.coordinated('checkin')
 async def checkin(access_token: str | dict, realm: Realm = CN) -> tuple[int, str]:
     """先查活动状态。只有明确开放且今日未签到时才发送一次签到请求。"""
     result = await _checkin_gate(access_token, realm, submit=True)
@@ -1401,29 +1358,16 @@ async def _submit_checkin(
         return -2, '该账号不支持签到，已跳过'
     try:
         async with _account_http_client(access_token if isinstance(access_token, dict) else {}) as client:
-<<<<<<< HEAD
-            _ensure_task_active(access_token)
-||||||| 9b6c8f0
-=======
             current = access_token.get('_checkin_current') if isinstance(access_token, dict) else None
             if billing_base(realm) != base or (current and not current()):
                 return -2, '账号状态已变更，已跳过签到'
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
+            _ensure_task_active(access_token)
             resp = await client.post(
                 f'{base}{billing_paths(realm, "daily-checkin")[0]}',
                 json={},
                 headers=checkin_headers(realm, access_token),
                 follow_redirects=False,
             )
-<<<<<<< HEAD
-        if message := task_gate.limited(resp):
-            return 429, message
-        code, _ = _envelope(resp)
-        if code == 0:
-||||||| 9b6c8f0
-        code, _ = _envelope(resp)
-        if code == 0:
-=======
         signal = _response_auth_signal(resp)
         if signal:
             return _account_error_code(signal, resp.status_code), upstreamerrors.AUTH_MESSAGES[signal]
@@ -1441,7 +1385,6 @@ async def _submit_checkin(
         if (raw_code in ('0', '200') and resp.status_code == 200 and not env.get('error')
                 and env.get('success', True) is True
                 and all(str(env[k]) in ('0', '200') for k in ('errcode', 'error_code') if k in env)):
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
             return 0, '签到成功'
         if code in (0, 200) or resp.status_code not in (200, 400):
             return -1, '签到异常，未收到有效的业务回执'
@@ -1562,14 +1505,18 @@ def _account_error_code(signal: str, status: int) -> int:
 def _credit_failure(resp: httpx.Response, code: int, auth: dict, *, enterprise: bool = False) -> str:
     # 只把服务端的等待秒数交回本次查询，不保留原始头、错误正文或凭据。
     timing = auth.get('_credit_timing')
-    if isinstance(timing, dict):
+    if isinstance(timing, dict) or resp.status_code == 429:
         text = getattr(resp, 'text', '')
         wait = upstreamerrors.retry_seconds(getattr(resp, 'headers', None),
                                             text if isinstance(text, str) and len(text) <= 1 << 20 else '')
         if wait or resp.status_code == 429 or code in (429, 6020):
-            timing['retry_after'] = wait or 60
+            if resp.status_code == 429 or code in (429, 6020):
+                task_gate.note_limit(wait)
+            if isinstance(timing, dict):
+                timing['retry_after'] = wait or 60
     prefix = '企业额度查询失败' if enterprise else '查询失败'
     signal = _response_auth_signal(resp)
+    billing_observation.observe(resp, signal)
     if not signal:
         return f'{prefix} code={code}'
     # 访问令牌过期时仍可正常续期。政策限制与过期都不应计入连续 401。
@@ -1645,33 +1592,7 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
         options['follow_redirects'] = False
         uid = str(auth.get('uid') or '')
         async with _account_http_client(auth) as client:
-<<<<<<< HEAD
-            for path in billing_paths(realm, 'user-resource'):
-                _ensure_task_active(auth)
-                resp = await client.post(
-                    f'{billing_base(realm)}{path}', json=body, headers=hdr
-                )
-                if resp.status_code != 404:
-                    break
-        assert resp is not None
-        billing_observation.observe(resp)
-        if message := task_gate.limited(resp):
-            return False, None, message, []
-        code, data = _credit_envelope(resp)
-        if code != 0 or not data:
-            return False, None, f'查询失败 code={code}', []
-||||||| 9b6c8f0
-            for path in billing_paths(realm, 'user-resource'):
-                resp = await client.post(
-                    f'{billing_base(realm)}{path}', json=body, headers=hdr
-                )
-                if resp.status_code != 404:
-                    break
-        assert resp is not None
-        code, data = _credit_envelope(resp)
-        if code != 0 or not data:
-            return False, None, f'查询失败 code={code}', []
-=======
+            _ensure_task_active(auth)
             resp = await client.post(base + resourcesummary.SUMMARY_PATH, json={}, headers=hdr, **options)
             if auth.get('_spend_check'):
                 if isinstance(guard := auth['_spend_check'], spendguard.SpendGuard):
@@ -1687,6 +1608,7 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
                 summary = resourcesummary.packages(items)
                 details = []
                 for path, body in resourcesummary.detail_requests(summary):
+                    _ensure_task_active(auth)
                     detail = await client.post(base + path, json=body, headers=hdr, **options)
                     code, _ = _credit_envelope(detail)
                     if detail.status_code != 200 or code not in (0, 200):
@@ -1699,7 +1621,6 @@ async def fetch_credits(auth: dict) -> tuple[bool, int | float | None, str, list
                 expires = [{'at': p.expiry, 'amount': _round_credits(float(p.remain)), 'created': p.created}
                            for p in resourcesummary.expiring(summary, details)]
                 return True, _round_credits(float(sum(p.remain for p in summary))), '查询成功', expires
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
 
         # 部分上游仍在新版 URL 直接返回 Accounts。保留原有金额钳位，不把缺字段当成 0。
         accounts = _extract_resource_accounts(data)
@@ -1753,17 +1674,10 @@ async def _fetch_enterprise_credits(
             resp = await client.post(
                 f'{base}{path}', json={}, headers=hdr, **options
             )
-<<<<<<< HEAD
-        billing_observation.observe(resp)
-        if message := task_gate.limited(resp):
-            return False, None, message, []
-||||||| 9b6c8f0
-=======
         if auth.get('_spend_check'):
             if isinstance(guard := auth['_spend_check'], spendguard.SpendGuard):
                 guard.observe(resp)
             return True, spendbalance.read_balance(resp, enterprise=True), '查询成功（企业额度）', []
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
         code, data = _credit_envelope(resp)
         if resp.status_code != 200 or code not in (0, 200) or not isinstance(data, dict):
             return False, None, _credit_failure(resp, code, auth, enterprise=True), []

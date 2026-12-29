@@ -338,7 +338,10 @@ class _Round:
             raise _Pause('ambiguous')
         counts = Counter(a['uid'] for a in files)
         accounts = {}
-        for a in wb2api.merge_pool_status(files, status, self.path):
+        for directory in (self.path, *shared_pool.peers(self.path)):
+            rows = [a for a in files if Path(a.get('_shared_dir') or self.path) == directory]
+            wb2api.merge_pool_status(rows, status, directory)
+        for a in files:
             uid = a['uid']
             p = pool.get(uid)
             # 关闭国际版时，旧上游可能把国际账号报告为 cn。不可用的凭证不参与
@@ -371,33 +374,17 @@ class _Round:
             source = Path(account.get('_shared_dir') or self.path)
             if (source / account['file']).is_symlink():
                 raise ValueError('changed')
-<<<<<<< HEAD
             raw = wb2api.read_account_file(account['file'], source)
             auth = globalinit.auth_dict_from_raw(raw, source)
-            if (auth['uid'] != uid or realm_of(auth) != account['realm']
-                    or auth['enterprise_id'] != account['enterprise_id']
-||||||| 9b6c8f0
-            raw = wb2api.read_account_file(account['file'], self.path)
-            auth = globalinit.auth_dict_from_raw(raw, self.path)
-            if (auth['uid'] != uid or realm_of(auth) != account['realm']
-                    or auth['enterprise_id'] != account['enterprise_id']
-=======
-            raw = wb2api.read_account_file(account['file'], self.path)
-            auth = globalinit.auth_dict_from_raw(raw, self.path)
             # 等待期间文件或版本开关可能改变。版本不再匹配时，原账号也不能继续占用名额。
             if routable_realm(raw) != account['realm'] or routable_realm(auth) != account['realm']:
                 raise _Pause('changed')
             if (auth['uid'] != uid or auth['enterprise_id'] != account['enterprise_id']
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
                     or auth['expires_at'] and auth['expires_at'] <= time.time()):
                 raise ValueError('changed')
             auth['_strict_credits'] = True
-<<<<<<< HEAD
             auth['_credit_source'] = 'queue'
-||||||| 9b6c8f0
-=======
             auth['_credit_file'] = account['file']
->>>>>>> 12e443c679e6f71de07fb537eca9122e5118dfc4
             ok, value, _, cached, *_ = await credits.get_credits(
                 auth, force=True, nickname=auth['nickname'])
             if ok is True and not cached and _valid_balance(value):
@@ -580,8 +567,11 @@ class _Round:
                     if a and _available(a) and _owned(a, entry):
                         await self.change(uid, False)
             else:
-                saved = credits.snapshot_entries(accounts=self.accounts.values(), auth_dir=self.path)
-                snapshot = {row['uid']: row['credits'] for row in saved['accounts']}
+                snapshot = {}
+                for directory in (self.path, *shared_pool.peers(self.path)):
+                    rows = (a for a in self.accounts.values() if Path(a.get('_shared_dir') or self.path) == directory)
+                    saved = credits.snapshot_entries(accounts=rows, auth_dir=directory)
+                    snapshot.update((row['uid'], row['credits']) for row in saved['accounts'])
                 for realm in ('cn', 'global'):
                     await self.manage_realm(realm, snapshot)
             self.check()

@@ -119,7 +119,7 @@ class RealmIsolationTest(unittest.IsolatedAsyncioTestCase):
         with mock.patch.object(accounts, '_refresh_one_token',
                                return_value={'ok': True, 'uid': 'local', 'nickname': '', 'message': ''}) as refresh:
             result = await accounts.refresh_all_tokens(12, {})
-            refresh.assert_awaited_once_with('workbuddy-b.json', self.base)
+            refresh.assert_awaited_once_with('workbuddy-b.json', self.base, batch=True)
         self.assertEqual((result['total'], result['skipped']), (1, 1))
         with mock.patch.object(renew, '_iter_accounts', return_value=[(self.base, rows[0])]), \
                 mock.patch.object(renew, 'refresh_and_save') as refresh:
