@@ -23,7 +23,7 @@ def git(*args):
     # this process, without persisting it in the checkout or passing it on argv.
     if args[:2] == ('push', 'origin'):
         args = ('-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential', *args)
-    return subprocess.check_output(['git', *args], text=True).strip()
+    return subprocess.check_output(['git', *args], encoding='utf-8').strip()
 
 
 def output(**values):
