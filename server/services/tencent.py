@@ -1520,9 +1520,14 @@ def _credit_failure(resp: httpx.Response, code: int | None, auth: dict, *, enter
         return f'{prefix}，账单回执无效或已被缓存'
     signal = _response_auth_signal(resp, require_evidence=True)
     # _credit_envelope 已排除带认证挑战和明确拒绝的 401，具体的撤销、失效或受限仍优先。
-    if resp.status_code == 401 and signal in ('auth_rejected', 'auth_gateway_unavailable') and code in (429, 6020):
+    if resp.status_code == 401 and signal == 'auth_rejected' and code in (429, 6020):
         signal = ''
-    billing_observation.observe(resp, signal, limited=not signal and code in (429, 6020))
+    # 只有 HTTP 状态时保持原有对外错误码。内部查分保护只认业务拒绝和明确的凭据挑战。
+    if resp.status_code == 401 and code == 401 and not signal:
+        billing_observation.observe(resp, 'auth_gateway_unavailable')
+        signal = 'auth_rejected'
+    else:
+        billing_observation.observe(resp, signal, limited=not signal and code in (429, 6020))
     if not signal:
         return f'{prefix} code={code}'
     # 访问令牌过期时仍可正常续期。政策限制与过期都不应计入连续 401。
