@@ -49,6 +49,16 @@ class _CacheEntry(NamedTuple):
     # 仅驻留进程内。上游自行换发凭证后，同一账单也不能命中旧会话的余额。
     credential: bytes
     version: realm.Realm
+    breakdown: dict[str, float] | None = None
+    revision: str = ''
+
+    def display(self) -> dict:
+        if not self.ok or self.credits is None:
+            return {}
+        meta: dict = {'credit_checked_at': int(self.at)}
+        if self.breakdown:
+            meta['credit_breakdown'] = self.breakdown.copy()
+        return meta
 
 
 _cache: dict[str, dict[str, _CacheEntry]] = {}
@@ -182,6 +192,29 @@ def cached_credits(uid: str, *, scope: str | None = None,
     if not 0 <= time.time() - item.at <= TTL_SECONDS:
         return None
     return item.ok, item.credits, item.message, item.expiries
+
+
+def cached_display(account: dict, directory: Path) -> dict:
+    """只给同一文件、同一版本且金额一致的网关快照补充账单元数据。"""
+    uid = str(account.get('uid') or '')
+    filename, revision = account.get('file'), account.get('account_revision')
+    if (not uid or uid not in _cache or not filename or not revision
+            or type(account.get('credits')) not in (int, float)
+            or account.get('auth_status') or _billing_realm(account) is None or _locally_expired(account)):
+        return {}
+    scope = _billing_scope(account, directory)
+    item = _cached_item(uid, scope)
+    if (not item or item.revision != revision or item.credits != account['credits']
+            or not 0 <= time.time() - item.at <= TTL_SECONDS):
+        return {}
+    # 同尺寸、同修改时间原位换证时文件版本可能相同。只对金额和版本均匹配的
+    # 少量快照复核完整会话，不能让上一次登录的分类出现在新账号上。
+    state = _file_state(filename, directory)
+    with db._lock:
+        if (state is not None and item.credential == state[1].encode()
+                and item is _cached_item(uid, scope) and 0 <= time.time() - item.at <= TTL_SECONDS):
+            return item.display()
+    return {}
 
 
 def cached_expiring_credits(account: dict) -> tuple[int | float, list[dict]] | None:
@@ -951,6 +984,9 @@ async def get_credits(
     到期列表见 tencent.fetch_credits 的说明。
     真实查询成功且 record=True 时，顺带比对余额并记录积分变动流水。
     """
+    tencent.credit_verification(auth)
+    if isinstance(meta := auth.get('_credit_meta'), dict) and meta is not auth:
+        meta.clear()
     if not force and auth.get('_auto_credits') and _billing_realm(auth) is not None:
         key = asyncio.get_running_loop(), _billing_scope(auth), str(auth.get('uid') or '')
         with db._lock:
@@ -963,15 +999,23 @@ async def get_credits(
 async def _query_credits(
     auth: dict, force: bool, nickname: str, record: bool,
 ) -> tuple[bool, int | float | None, str, bool, int | None, list[dict]]:
+    def rejected(reason: str, message: str):
+        tencent.credit_verification(auth, reason)
+        return False, None, message, False, None, []
+
+    def publish(item: _CacheEntry):
+        if isinstance(meta := auth.get('_credit_meta'), dict) and meta is not auth:
+            meta.update(item.display())
+
     version = _billing_realm(auth)
-    unavailable = (False, None, upstreamerrors.AUTH_MESSAGES['auth_realm_unavailable'], False, None, [])
+    unavailable = upstreamerrors.AUTH_MESSAGES['auth_realm_unavailable']
     if version is None:
-        return unavailable
+        return rejected('unavailable', unavailable)
     uid = str(auth.get('uid') or '')
     if not uid:
         ok, value, message, expiries = await tencent.fetch_credits(auth)
         if _billing_realm(auth) != version:
-            return unavailable
+            return rejected('stale', unavailable)
         return ok, value, message, False, None, expiries
 
     directory = auth.get('_risk_auth_dir') or config.AUTH_DIR
@@ -979,40 +1023,45 @@ async def _query_credits(
     key = (owner, uid)
     scope = _billing_scope(auth)
     # 开始前也要核对，避免旧队列取得旧缓存或向上游再次发送已轮换的令牌。
-    changed = (False, None, '账号凭证或账单已更新，请刷新列表后重试', False, None, [])
+    changed = '账号凭证或账单已更新，请刷新列表后重试'
     session = _credit_session(auth)
     if session is None:
-        return changed
+        return rejected('stale', changed)
     credential = session.encode() if session else _credit_identity(auth)
     request_key = scope, uid, credential
     source = auth.get('_credit_source', 'balance')
     managed = source != 'balance' or auth.get('_auto_credits')
     if task_gate.paused(directory, uid):
-        return False, None, '账号已完全暂停', False, None, []
+        return rejected('unavailable', '账号已完全暂停')
     held = hold_kinds(directory).get(uid)
     if managed and held == 'restricted':
-        return False, None, '查询失败 account_restricted（账号受限，已跳过）', False, None, []
+        return rejected('unavailable', '查询失败 account_restricted（账号受限，已跳过）')
     if managed and held and not (force and source == 'verify'):
-        return False, None, '登录告警保护中，已跳过', False, None, []
+        return rejected('unavailable', '登录告警保护中，已跳过')
     automatic = not force and (auth.get('_auto_credits') or source in ('dashboard', 'panel', 'pool'))
-    if not force and (auth.get('_skip_credits') or (automatic and _locally_expired(auth))):
-        return False, None, '账号当前不可用，已跳过自动积分查询', False, None, []
-    strict = bool(auth.get('_strict_credits'))
+    if automatic and _locally_expired(auth):
+        return rejected('unavailable', '账号当前不可用，已跳过自动积分查询')
+    skip = not force and auth.get('_skip_credits')
+    strict = bool(auth.get('_strict_credits') or auth.get('_spend_check'))
     with db._lock:
         wait = _waits.get(request_key)
         if wait:
             remaining = math.ceil((wait.auto_at if automatic else wait.retry_at) - time.time())
             if remaining > 0:
                 if automatic and wait.restricted:
-                    return False, None, '查询失败 account_restricted（上次查账受限，请先人工核实）', False, None, []
-                return False, None, f'账单服务暂不可用，请在 {remaining} 秒后再查积分', False, None, []
+                    return rejected('unavailable', '查询失败 account_restricted（上次查账受限，请先人工核实）')
+                return rejected('unavailable', f'账单服务暂不可用，请在 {remaining} 秒后再查积分')
         if not force and not strict and not _locally_expired(auth):
             hit = cached_credits(uid, scope=scope, credential=credential)
             if hit is not None and all(x.get('at', 0) > time.time() for x in hit[3]):
                 ok, credits, message, expiries = hit
+                if not skip:
+                    publish(_cache[uid][scope])
                 return ok, credits, f'{message}（缓存）', True, cache_age(uid, scope=scope), expiries
-            if automatic and (recent := _recent_balance(uid, scope, credential)):
+            if automatic and not skip and (recent := _recent_balance(uid, scope, credential)):
                 return recent
+        if skip:
+            return rejected('unavailable', '账号当前不可用，已跳过自动积分查询')
         checks = _pending_checks.setdefault(key, _Checks())
         checks.started += 1
         checks.active += 1
@@ -1023,24 +1072,25 @@ async def _query_credits(
         if setting:
             hold = await asyncio.to_thread(_credit_hold, auth, setting)
             if hold:
-                return False, None, hold, False, None, []
+                return rejected('unavailable', hold)
             if (_pending_checks.get(key) is not checks or _credit_session(auth) != session
                     or _billing_realm(auth) != version or _billing_scope(auth) != scope):
-                return changed
+                return rejected('stale', changed)
         # 只在网络请求两端加锁。签到、导入等操作会摘掉原批次，后续请求另起一批。
         timing: dict[str, int] = {}
         projection: dict[str, list[dict]] = {}
+        breakdown: dict[str, float] = {}
         with billing_observation.capture() as event:
             ok, credits, message, expiries = await tencent.fetch_credits(
-                dict(auth, _credit_timing=timing, _credit_projection=projection))
+                dict(auth, _credit_timing=timing, _credit_projection=projection, _credit_breakdown=breakdown))
         deadline = time.time() + timing.get('retry_after', 0)
         if setting and timing:
             await asyncio.to_thread(_save_wait, setting, deadline)
         if _billing_realm(auth) != version:
-            return unavailable
+            return rejected('stale', unavailable)
         if (task_gate.paused(directory, uid) or _credit_session(auth) != session or session_scope(directory) != owner
                 or _billing_scope(auth) != scope):
-            return changed
+            return rejected('stale', changed)
         with db._lock:
             # 乱序响应只能延长服务端明确的等待。旧会话及同会话较早的普通失败不能拦住新结果。
             current = _pending_checks.get(key) is checks and ticket == checks.started
@@ -1061,16 +1111,17 @@ async def _query_credits(
                         _waits.pop(next(iter(_waits)))
                 _waits[request_key] = _CreditWait(retry_at, auto_at, restricted or previous.restricted)
             if _pending_checks.get(key) is not checks:
-                return False, None, '账号或余额已变更，请刷新列表后重试', False, None, []
+                return rejected('stale', '账号或余额已变更，请刷新列表后重试')
             if ticket != checks.started:
                 # 迟到的响应不能盖掉新余额。只复用此批中已发布的同源新结果，
                 # 并明确标为缓存，额度排队等要求实时值的操作不能拿它停用账号。
                 latest = checks.published
                 if (not strict and latest is not None and latest is _cache.get(uid, {}).get(scope)
                         and latest.credential == credential and 0 <= time.time() - latest.at <= TTL_SECONDS):
+                    publish(latest)
                     return (latest.ok, latest.credits, f'{latest.message}（缓存）', True,
                             cache_age(uid, scope=scope), latest.expiries)
-                return False, None, '已有更新的余额查询，请稍后刷新', False, None, []
+                return rejected('stale', '已有更新的余额查询，请稍后刷新')
 
             if not ok:
                 kind = billing_observation.failure(event, message)
@@ -1107,19 +1158,24 @@ async def _query_credits(
                     # 队列仅核对汇总。没有请求到期明细，不能据此清空流水基线或给
                     # 展示缓存续期。新余额或凭证与展示结果不一致时，该条缓存立即失效。
                     existing = entries.get(scope)
-                    if existing and (existing.credential != credential or existing.credits != credits):
+                    if existing and (existing.credential != credential or
+                                     (existing.breakdown or {}).get('general', existing.credits) != credits):
                         entries.pop(scope)
                     if entries:
                         _cache[uid] = entries
                     else:
                         _cache.pop(uid, None)
                     return ok, credits, message, False, None, expiries
-                checks.published = _CacheEntry(now, ok, credits, message, expiries, owner, credential, version)
+                checks.published = _CacheEntry(now, ok, credits, message, expiries, owner, credential, version,
+                                               breakdown or None, auth.get('_credit_revision', '') if session else '')
+                publish(checks.published)
                 entries[scope] = checks.published
                 _cache[uid] = entries
                 if record:
                     try:
-                        record_balance(uid, nickname, credits, expiries, scope=scope, owner=owner, credential=credential,
+                        # 分类只在上游短缓存内有效。较长的自动查分保护只复用无分类的旧账单。
+                        record_balance(uid, nickname, credits, expiries, scope=scope, owner=owner,
+                                       credential=b'' if breakdown else credential,
                                        ledger=ledger_scope(auth, directory),
                                        previous_expiries=projection.get('previous'))
                     except Exception:  # noqa: BLE001

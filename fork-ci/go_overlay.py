@@ -95,6 +95,8 @@ def prepare_go(src):
     env.update(GOWORK='off', GOENV='off', GOFLAGS='', CGO_ENABLED='0')
     subprocess.run(['go', 'mod', 'verify'], cwd=src, env=env, check=True)
     test_go(src, env)
+    subprocess.run([sys.executable, '-I', '-B', HERE.parent / 'dev/verify_credit_contract.py', src],
+                   cwd=HERE.parent, env=env, check=True)
     with tempfile.TemporaryDirectory() as tmp:
         subprocess.run(['go', 'build', '-mod=readonly', '-trimpath', '-buildvcs=false',
                         '-o', Path(tmp) / 'wb2api', './cmd/server'], cwd=src, check=True,

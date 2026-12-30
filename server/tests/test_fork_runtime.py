@@ -467,6 +467,14 @@ class CoordinationWire(Fixture):
             active = True
             self.assertEqual(asyncio.run(task_gate.exchange(group, request)), {'lease': '42'})
             self.assertEqual(observed, ['/status', '/status', '/admin/task-coordination'])
+            observed.clear()
+            probe = task_gate.capability(group, {'connected': True, 'fork_runtime': {'coordination': True}})
+            request = {'op': 'balance', 'uid': 'fixture'}
+            self.assertEqual(asyncio.run(task_gate.exchange(group, request, probe=probe)), {'lease': '42'})
+            active = False
+            other = dict(group, base_url='http://localhost:9010/')
+            self.assertIsNone(asyncio.run(task_gate.exchange(other, request, probe=probe)))
+            self.assertEqual(observed, ['/admin/task-coordination', '/status'])
 
 
 class TaskGuard(Fixture):
@@ -490,7 +498,7 @@ class TaskGuard(Fixture):
         self.feedback = []
         self.state = {'lease': '1'}
 
-        async def exchange(group, payload):
+        async def exchange(group, payload, *, probe=None):
             self.assertEqual(group, self.group)
             self.assertEqual(self.uid, payload['uid'])
             self.feedback.append(payload)
@@ -683,6 +691,30 @@ class SharedPoolTest(Fixture):
         self.assertEqual(set(both), {'one', 'two'})
         self.assertEqual(both['two']['_shared_dir'], str(self.b))
         self.assertFalse(creditqueue._same_identity(both['one'], dict(both['one'], _shared_dir=str(self.b))))
+
+    def test_queue_rechecks_the_credential_in_the_shared_directory(self):
+        asyncio.run(self._check_shared_queue())
+
+    async def _check_shared_queue(self):
+        from server.services import creditqueue
+        [(group, _)] = creditqueue._groups()
+        cycle = creditqueue._Round(group, creditqueue._plan(), False, mock.AsyncMock())
+        with mock.patch.object(cycle, 'check'), mock.patch.object(
+                credits, 'get_credits', return_value=(True, 10, '', False, None, [])) as query:
+            cycle.accounts = await cycle.read()
+            account = cycle.accounts['two']
+            self.assertTrue(await cycle.balance(account))
+            auth = query.await_args.args[0]
+            self.assertEqual(Path(auth['_risk_auth_dir']), self.b)
+            self.assertTrue(auth['_strict_credits'])
+            cycle.check_sessions(cycle.accounts, {'two'})
+            path = self.b / account['file']
+            path.write_bytes(path.read_bytes() + b' ')
+            with self.assertRaises(creditqueue._Pause):
+                cycle.check_sessions(cycle.accounts, {'two'})
+            with self.assertRaises(creditqueue._Pause):
+                await cycle.balance(account)
+            query.assert_awaited_once()
 
     def test_group_protection_and_duplicate(self):
         from server.routers import upstreams

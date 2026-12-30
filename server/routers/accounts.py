@@ -1215,6 +1215,19 @@ async def account_speed_health_apply(
     return out
 
 
+def _with_credit_metadata(payload: dict, directory: Path | None) -> dict:
+    # 列表缓存不能给积分续期。仅在本次响应中补充同源分类，不修改缓存中的网关快照。
+    if not directory:
+        return payload
+    rows = []
+    for account in payload['accounts']:
+        meta = {}
+        if not _skip_auto_credits(account) and not _credit_risk_pause(account):
+            meta = creditsvc.cached_display(account, directory)
+        rows.append({**account, **meta} if meta else account)
+    return {**payload, 'accounts': rows}
+
+
 @router.get('/accounts')
 async def list_accounts(upstream_id: int | None = Query(None),
                         user: dict = Depends(security.current_user)) -> dict:
@@ -1240,7 +1253,8 @@ async def list_accounts(upstream_id: int | None = Query(None),
         # 心跳已开始时，先复用同一份网关读取。内容不变仍可省掉整组文件扫描。
         observed = await _observe_pool(group, read, cache_key, False)
         cached = accountcache.get(cache_key) if observed[1] is not None else None
-    # 原地覆盖授权文件不会改变目录时间。命中时只复核文件元数据，不重新读 JSON 或查询余额。
+    # 原地覆盖授权文件不会改变目录时间。命中时复核文件元数据，只有补充积分分类时
+    # 才复核匹配的会话。这里不查询余额。
     if cached is not None:
         items = cached.get('accounts', [])
         dead = creditsvc.session_dead_uids(base_dir) if any(a.get('needs_relogin') for a in items) else set()
@@ -1250,7 +1264,7 @@ async def list_accounts(upstream_id: int | None = Query(None),
                and (not base_dir or not a.get('account_revision')
                     or wb2api.account_revision(base_dir / a['file']) == a['account_revision'])
                for a in items) and accountcache.get(cache_key) is cached:
-            return cached
+            return _with_credit_metadata(cached, base_dir)
     local_group_pool = upstreamsvc.uses_local_group_pool(group)
     status, signature = observed or await _observe_pool(group, read, cache_key, local_group_pool)
     # 等待网关期间有可能完成新登录。在网络请求之后读取文件，避免把旧余额合到旧文件上返回。
@@ -1293,7 +1307,7 @@ async def list_accounts(upstream_id: int | None = Query(None),
     }
     if signature is not None and _current_pool_status(accounts, status):
         accountcache.put(cache_key, payload, read=read, signature=signature)
-    return payload
+    return _with_credit_metadata(payload, base_dir)
 
 
 @router.get('/accounts/order')
@@ -2306,6 +2320,7 @@ async def _prepare_checkin(group: dict, upstream_id: int | None, directory: Path
 def _checkin_balance_auth(filename: str, directory: Path, sent: dict) -> dict | None:
     """签到回执可能晚于重新登录或令牌过期，此时不再补查旧会话的余额。"""
     try:
+        revision = wb2api.account_revision(directory / filename)
         current = _auth_dict(wb2api.read_account_file_any(filename, directory), directory)
     except (OSError, ValueError):
         return None
@@ -2315,6 +2330,7 @@ def _checkin_balance_auth(filename: str, directory: Path, sent: dict) -> dict | 
     if any(str(current[k] or '') != str(sent[k] or '') for k in identity):
         return None
     current['_credit_file'] = filename
+    current['_credit_revision'] = revision
     return current
 
 
@@ -2433,6 +2449,7 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
     # 手动签到不会带动它更新，所以这里主动查一次返回给前端。
     credits: int | float | None = None
     expiries: list[dict] = []
+    credit_meta: dict = {}
     if ok:
         # 签到会改变余额，先失效缓存再查实时值
         creditsvc.invalidate(uid, auth_dir=base_dir)
@@ -2441,6 +2458,7 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
         if code == 0 and _checkin_group_current(group, upstream_id, base_dir):
             current = _checkin_balance_auth(filename, base_dir, payload)
             if current is not None:
+                current['_credit_meta'] = credit_meta
                 _, credits, _, _, _, expiries = await creditsvc.get_credits(
                     dict(current, _credit_source='checkin'), nickname=nickname, force=True,
                 )
@@ -2454,6 +2472,7 @@ async def account_checkin(filename: str, upstream_id: int | None = Query(None),
         'already': code == 10001,
         'credits': credits,
         'expiries': expiries,
+        **credit_meta,
     }
 
 
@@ -2571,6 +2590,8 @@ async def account_credits(
     acct = raw.get('account', raw) or {}
     auth = _auth_dict(raw, base_dir)
     auth['_credit_file'] = filename
+    auth['_credit_revision'] = wb2api.account_revision(base_dir / filename)
+    auth['_credit_meta'] = {}
     ok, value, message, cached, age, expiries = await creditsvc.get_credits(
         dict(auth, _credit_source='verify' if force else 'panel'),
         force=force, nickname=str(acct.get('nickname') or ''),
@@ -2583,6 +2604,7 @@ async def account_credits(
         'cached': cached,
         'cache_age': age,
         'expiries': expiries,
+        **auth['_credit_meta'],
     }
 
 
@@ -2672,10 +2694,24 @@ def credits_snapshot(include_inactive: bool = Query(False),
     }
 
 
+def _credit_risk_pause(account: dict) -> bool:
+    """上游风险状态损坏时不展示已缓存的明细，也不主动探测该账号。"""
+    risk = account.get('refresh_risk')
+    if risk is None:
+        return False
+    if not isinstance(risk, dict) or risk.get('paused'):
+        return True
+    try:
+        return accountrisk.is_risk_pause(account)
+    except (TypeError, ValueError, OverflowError):
+        return True
+
+
 def _skip_auto_credits(account: dict) -> bool:
-    """页面心跳不测活。模型专属冷却或积分不足不等同于登录失效。"""
+    """只读余额允许有效的临时手动冷却。一般停用、额度排队和认证风险仍须跳过。"""
     return bool(
-        account.get('disabled_by_panel') or account.get('manual_disabled') or account.get('disabled')
+        account.get('disabled_by_panel') or account.get('disabled')
+        or (account.get('manual_disabled') and not wb2api.manual_cooling_active(account))
         or account.get('session_review') or account.get('session_restricted')
         or account.get('is_expired') or account.get('needs_relogin') or account.get('invalid_reason')
         or account.get('auth_status') in ('token_expired', 'token_revoked', 'session_dead',
@@ -2769,13 +2805,16 @@ async def query_account_credits(upstream_id: int | None, *, force: bool = False,
     if group and not force and not group.get('enabled', True):
         accounts = []
     accounts = [a for a in accounts if not a.get('realm_unavailable') and routable_realm(a) is not None]
+    task_probe = None
     if accounts and group:
         status = (grouppool.group_pool_status(group) if upstreamsvc.uses_local_group_pool(group)
                   else await accountrisk.batch_status(group))
+        task_probe = task_gate.capability(group, status)
         wb2api.merge_pool_status(accounts, status, base_dir, session_dead=creditsvc.session_dead_uids(base_dir))
     accounts = _credit_sources([a for a in accounts if not a.get('realm_unavailable')])
     skipped = count - len(accounts)
     sem = asyncio.Semaphore(config.CREDITS_CONCURRENCY)
+    credit_meta: dict[str, dict] = {}
 
     async def one(
         acc: dict,
@@ -2791,6 +2830,7 @@ async def query_account_credits(upstream_id: int | None, *, force: bool = False,
             auth = _auth_dict(raw, base_dir)
             auth['_credit_file'] = acc['file']
             auth['_credit_source'] = 'pool' if source == 'partial_pool' else source
+            auth['_task_probe'] = task_probe
             if task_gate.full_pause(acc) or acc.get('session_restricted') or (
                     source == 'batch' and (acc.get('session_review') or acc.get('needs_relogin'))):
                 return acc['uid'], False, None, '账号已暂停、受限或待核验，已跳过', False, None, [], revision
@@ -2798,7 +2838,7 @@ async def query_account_credits(upstream_id: int | None, *, force: bool = False,
             if not force:
                 auth['_auto_credits'] = True
                 auth['_skip_credits'] = _skip_auto_credits(acc)
-            if accountrisk.is_risk_pause(acc):
+            if _credit_risk_pause(acc):
                 return acc['uid'], False, None, '账号已保护性暂停，请检查账号预警', False, None, [], revision
             if not force and (acc.get('disabled_by_panel') or acc.get('auth_status')):
                 # 启停只改文件后缀，同一凭证的计费缓存可能仍在。不可将它作为本轮新余额返回。
@@ -2808,6 +2848,8 @@ async def query_account_credits(upstream_id: int | None, *, force: bool = False,
             if not auth['uid'] or str(auth['uid']) != acc['uid']:
                 # 排队期间文件可能已替换，不能把新账号的余额返回给旧的列表项。
                 return acc['uid'], False, None, '账号信息缺失或已变更，请刷新列表', False, None, [], ''
+            auth['_credit_revision'] = revision
+            auth['_credit_meta'] = credit_meta[acc['uid']] = {}
             ok, value, message, cached, age, expiries = await creditsvc.get_credits(
                 auth, force=force, nickname=str(acc.get('nickname') or ''),
             )
@@ -2846,14 +2888,16 @@ async def query_account_credits(upstream_id: int | None, *, force: bool = False,
             'cache_age': age,
             'message': message,
             'expiries': expiries,
+            **(credit_meta.get(uid, {}) if ok and revision else {}),
         }
         # 企业额度不限量时，查询成功但没有可相加的数值。
         if not ok:
+            meta[uid]['credit_query_failed'] = True
             if creditsvc.restricted_message(message) or (
                     not force and revision and revision == acc.get('account_revision')
                     and acc.get('auth_status') == 'account_restricted'):
                 meta[uid]['auth_status'] = 'account_restricted'
-            if not force and (_skip_auto_credits(acc) or accountrisk.is_risk_pause(acc)):
+            if not force and (_skip_auto_credits(acc) or _credit_risk_pause(acc)):
                 skipped += 1
                 continue
             failed.append(f'{uid[:12]}: {message}')

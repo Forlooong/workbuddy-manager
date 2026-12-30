@@ -68,7 +68,15 @@ class Conflict(Unavailable):
     pass
 
 
-async def exchange(group, payload):
+def capability(group, status):
+    """Reuse this batch's status only for the gateway that supplied it."""
+    if not status.get('connected') or status.get('status_error'):
+        return None
+    runtime = status.get('fork_runtime')
+    return group['base_url'], isinstance(runtime, dict) and runtime.get('coordination') is True
+
+
+async def exchange(group, payload, *, probe=None):
     from .. import upstreamsvc
     from ..services import wb2api
     if not group or upstreamsvc.uses_local_group_pool(group):
@@ -79,11 +87,12 @@ async def exchange(group, payload):
     if payload['op'] in ('balance', 'checkin'):
         # A legacy upstream can answer /status yet have no coordinator.
         # Never POST account IDs to unverified admin routes.
-        status = await wb2api.get_status(base_url=group['base_url'], api_key=key)
-        if not status.get('connected'):
-            raise Unavailable
-        runtime = status.get('fork_runtime') or {}
-        if not runtime.get('coordination'):
+        if not probe or probe[0] != group['base_url']:
+            status = await wb2api.get_status(base_url=group['base_url'], api_key=key)
+            if not status.get('connected'):
+                raise Unavailable
+            probe = capability(group, status)
+        if not probe or not probe[1]:
             return None
     try:
         async with config.http_client(4, connect=2) as client:
@@ -131,7 +140,7 @@ def coordinated(op):
                 return _blocked(op, '账号已完全暂停')
             group = accountrisk._group(directory)
             try:
-                permit = await exchange(group, {'op': op, 'uid': uid})
+                permit = await exchange(group, {'op': op, 'uid': uid}, probe=auth.get('_task_probe'))
             except Unavailable:
                 return _blocked(op, '暂时无法确认后台任务状态，请稍后重试')
             if permit is None:
