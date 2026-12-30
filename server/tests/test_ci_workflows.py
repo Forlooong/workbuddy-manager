@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import os
+import runpy
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 
@@ -26,8 +28,18 @@ class WorkflowTest(unittest.TestCase):
         jobs = stable['jobs']
         self.assertIn('check', jobs['publish']['needs'])
         self.assertIn('!inputs.verify_only', jobs['publish']['if'])
+        self.assertIn("github.ref == 'refs/heads/main'", jobs['publish']['if'])
+        self.assertIn("inputs.verify_only && startsWith(github.ref, 'refs/heads/codex/resolve-')",
+                      jobs['prepare']['if'])
         self.assertTrue(any('unittest discover -s server/tests -t .' in s.get('run', '')
                             for s in jobs['check']['steps']))
+
+    def test_rehearsal_matches_integrated_source_even_before_first_fork_tag(self) -> None:
+        select = runpy.run_path(str(_WORKFLOWS.parents[1] / 'fork-ci/plan.py'))['verification_base']
+        for tags, expected in [('v2.16.1.2', 0), ('v2.19.2.1\nv2.19.2.11\nv2.19.2.8', 11)]:
+            with patch.dict(select.__globals__, git=unittest.mock.Mock(
+                    side_effect=["    version='2.19.2',", tags])):
+                self.assertEqual(select(), ('v2.19.2', expected))
 
     def test_checkouts_do_not_persist_credentials(self) -> None:
         for path in _WORKFLOWS.glob('*.yml'):

@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       verify_only:
-        description: Run all checks on current main without publishing
+        description: Check main or a resolved codex/resolve- branch without publishing
         type: boolean
         default: false
 
@@ -16,7 +16,10 @@ concurrency:
 
 jobs:
   prepare:
-    if: github.repository == 'Forlooong/workbuddy-manager' && github.ref == 'refs/heads/main'
+    if: >-
+      github.repository == 'Forlooong/workbuddy-manager' &&
+      (github.ref == 'refs/heads/main' ||
+       (inputs.verify_only && startsWith(github.ref, 'refs/heads/codex/resolve-')))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -102,7 +105,7 @@ jobs:
 
   publish:
     needs: [prepare, check]
-    if: success() && !inputs.verify_only && needs.prepare.outputs.release != '' && needs.check.outputs.digest != ''
+    if: success() && github.ref == 'refs/heads/main' && !inputs.verify_only && needs.prepare.outputs.release != '' && needs.check.outputs.digest != ''
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

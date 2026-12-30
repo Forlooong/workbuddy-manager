@@ -313,6 +313,27 @@ export interface AuthStartResult {
   };
 }
 
+/** 面板本地记录的单号流水。日期和明细时间都以面板服务器为准。 */
+export interface AccountCreditFlow {
+  day: string;
+  today: string;
+  income: number;
+  expense: number;
+  net: number;
+  missing_credit: number;
+  ambiguous: boolean;
+  total: number;
+  page: number;
+  page_size: number;
+  items: {
+    ts: number;
+    time: string;
+    kind: 'income' | 'expense';
+    credits: number | null;
+    model: string | null;
+  }[];
+}
+
 export type OfficialUsagePeriod = 'today' | '7d' | 'month';
 
 /** 仅含官方用量汇总。day 是服务器截止日，未取全时 credits 是 sampled 条记录的小计。 */
@@ -338,7 +359,7 @@ export interface CheckinStatus {
 }
 
 export const accountApi = {
-  proxies: () => get<{routes: string[]; default: string}>('/api/proxies'),
+  proxies: () => get<{routes: string[]; default: string; regions?: Record<string, string>}>('/api/proxies?regions=true'),
   /** 上游「账号管理接口」（admin.enabled）开关状态；供解禁队列判断能否真的解封。
    *  非默认分组返回 null（面板读不到那套实例的 config.json）。 */
   adminApiStatus: (upstreamId?: number | null) =>
@@ -480,12 +501,13 @@ export const accountApi = {
           to: {id: number | null; name: string}}>(
       `/api/accounts/${encodeURIComponent(file)}/move${groupQs(upstreamId)}`,
       {to_upstream_id: toUpstreamId}),
-  /** 临时禁用 / 启用账号（issue #21）：改文件名 + 触发上游重载。 */
+  /** 完全暂停或恢复该账号。 */
   setFullPause: (file: string, uid: string, paused: boolean, upstreamId?: number | null) =>
     post<{ok: boolean; paused: boolean}>(
       `/api/accounts/${encodeURIComponent(file)}/full-pause${groupQs(upstreamId)}`, {uid, paused}),
+  /** 上游状态位和改名停用对自动任务的影响不同，以服务端的实际操作为准。 */
   setDisabled: (file: string, disabled: boolean, upstreamId?: number | null) =>
-    post<{ok: boolean; file: string; disabled: boolean; changed: boolean;
+    post<{ok: boolean; file: string; disabled: boolean; changed: boolean; via?: 'manual_disabled' | 'rename';
           reload_triggered: boolean; message: string}>(
       `/api/accounts/${encodeURIComponent(file)}/disabled${groupQs(upstreamId)}`, {disabled}),
   /**
@@ -526,6 +548,18 @@ export const accountApi = {
       results: {ok: boolean; file: string; uid?: string; message?: string}[];
       reload_triggered: boolean;
     }>('/api/accounts/batch-delete', {files, upstream_id: upstreamId ?? undefined}),
+  creditFlow: async (
+    file: string, upstreamId: number | null, revision: string,
+    day: string | undefined, page: number, signal: AbortSignal,
+  ) => {
+    const params = new URLSearchParams(groupQs(upstreamId));
+    params.set('account_revision', revision);
+    if (day) params.set('day', day);
+    params.set('page', String(page));
+    return (await http.get<AccountCreditFlow>(
+      `/api/accounts/${encodeURIComponent(file)}/credit-flow?${params}`, {signal},
+    )).data;
+  },
   officialUsage: async (
     file: string, upstreamId: number | null, signal: AbortSignal, period: OfficialUsagePeriod = 'today', revision?: string,
   ) => {
@@ -1112,7 +1146,8 @@ export const proxyApi = {
       `/api/proxy-routes/${encodeURIComponent(name)}${query ? `?${query}` : ''}`);
   },
   import: (text: string) =>
-    post<ProxyRouteReload & {imported: number; problems: string[]}>('/api/proxy-routes/import', {text}),
+    post<ProxyRouteReload & {imported: number; skipped?: number; problems: string[]}>('/api/proxy-routes/import', {text}),
+  saveProbeDaily: (enabled: boolean) => put<{enabled: boolean}>('/api/settings/proxy-probe', {enabled}),
   probe: (name: string) => post<ProxyProbe>('/api/proxy-routes/probe', {name}),
   /** 绑定管理：全部账号 + 各自绑定的线路（空 = 跟随池策略） */
   bindings: (upstreamId?: number | null) =>

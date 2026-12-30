@@ -32,6 +32,7 @@ import {
   StickyNote,
   Scale,
   ListX,
+  ListOrdered,
    FolderInput,
    TriangleAlert,
    ScanSearch,
@@ -50,7 +51,9 @@ import type {
   UpstreamEndpoint,
   UpstreamStatus,
 } from '@/lib/types';
-import {expiryBarPercent, expiryVisual, fmtAgo, fmtDateTime, fmtNumber, fmtRemain} from '@/lib/format';
+import {
+  expiryBarPercent, expiryVisual, fmtAgo, fmtCreditAmount, fmtCreditDetail, fmtDateTime, fmtNumber, fmtRemain,
+} from '@/lib/format';
 import {
   AVAILABILITY_GROUPS,
   accountBalance,
@@ -74,6 +77,7 @@ import {
   mergePoolStatus,
   rateLimitedModels,
   sessionInvalid,
+  upstreamStatusIssue,
   updateLiveCredits,
 } from '@/lib/account-status';
 import {
@@ -88,6 +92,7 @@ import {
 import {
   getAccountsSort,
   getAccountsSortDirection,
+  watchExpiryDailyGroup,
   setAccountsSort,
   setAccountsSortDirection,
 } from '@/lib/display-prefs';
@@ -98,6 +103,8 @@ import {ConfirmDialog} from '@/components/common/layout/ConfirmDialog';
 import {LoadError} from '@/components/common/states/LoadError';
 import {SkeletonBar} from '@/components/common/states/SkeletonBar';
 import {AddAccountDialog, type ReloginTarget} from '@/components/common/accounts/AddAccountDialog';
+import {AccountProxyOptions} from '@/components/common/accounts/AccountProxyOptions';
+import {groupAccountProxies} from '@/lib/account-proxy-groups';
 import {UploadAccountsButton} from '@/components/common/accounts/UploadAccountsButton';
 import {CreditCountdown} from '@/components/common/accounts/CreditCountdown';
 import {AccountInviteButton} from '@/components/common/accounts/AccountInviteButton';
@@ -106,6 +113,7 @@ import {OfficialUsageButton} from '@/components/common/accounts/OfficialUsageBut
 import {AccountNoteDialog} from '@/components/common/accounts/AccountNoteDialog';
 import {AccountWeightDialog} from '@/components/common/accounts/AccountWeightDialog';
 import {AccountCreditReserveDialog} from '@/components/common/accounts/AccountCreditReserveDialog';
+import {AccountCreditFlowDialog} from '@/components/common/accounts/AccountCreditFlowDialog';
 import {MoveAccountDialog} from '@/components/common/accounts/MoveAccountDialog';
 import {UpstreamFormDialog} from '@/components/common/upstreams/UpstreamFormDialog';
 import {AccountCoolingDialog} from '@/components/common/accounts/AccountCoolingDialog';
@@ -204,6 +212,8 @@ export default function AccountsPage() {
   const [confirmingLogins, setConfirmingLogins] = useState(new Map<string, symbol | null>());
   const [queueOpen, setQueueOpen] = useState(false);
   const [proxyRoutes, setProxyRoutes] = useState<string[] | null>(null);
+  const [proxyRegions, setProxyRegions] = useState<Record<string, string>>();
+  const proxyGroups = useMemo(() => groupAccountProxies(proxyRoutes ?? [], proxyRegions), [proxyRoutes, proxyRegions]);
   // 备注编辑（issue #67）：记的是**哪个账号**而不是布尔——弹窗要以该账号当前的
   // 备注为初值，否则会拿上一个账号的内容去保存。
   const [noteTarget, setNoteTarget] = useState<Account | null>(null);
@@ -233,6 +243,8 @@ export default function AccountsPage() {
    */
   const [q, setQ] = useState('');
   const [statusGroup, setStatusGroup] = useState<GroupFilter>('all');
+  const [dailyGroup, setDailyGroup] = useState(false);
+  useEffect(() => watchExpiryDailyGroup(setDailyGroup), []);
   const [sort, setSort] = useState<SortKey>('default');
   const [sortDirection, setSortDirection] = useState<SortDirection>('asc');
   /**
@@ -269,6 +281,7 @@ export default function AccountsPage() {
    * null = 默认分组（升级前那套，行为逐字不变）；其余 = 上游记录的 id。
    */
   const [groupId, selectGroup] = useState<number | null>(null);
+  const [flowTarget, setFlowTarget] = useState<{key: string; trigger: HTMLButtonElement} | null>(null);
   const [reserveTarget, setReserveTarget] = useState<{
     account: Account;
     upstreamId: number | null;
@@ -277,6 +290,7 @@ export default function AccountsPage() {
     if (id === groupId) return;
     creditsGeneration.current += 1;
     setReserveTarget(null);
+    setFlowTarget(null);
     setLogin(null);
     setConfirmingLogins(new Map());
     setProbeOpen(false);
@@ -360,9 +374,7 @@ export default function AccountsPage() {
    * 单独一个 hook：它失败时账号列表仍然是好的，只是每个号的状态只能标成「未知」
    * （`mergePoolStatus` 的既定行为，见 lib/account-status 的注释——刻意不标「未加载」，
    * 那会把「连不上上游」误报成「账号文件坏了」）。所以它**不该**把整页判成失败，
-   * 但也不能像原来那样静默：由 `upstreamFailed` 挂一条行内说明。
-   *
-   * 原实现这里是 `if (upRes.status === 'fulfilled')` —— 没有 else，失败完全无声。
+   * 请求失败、状态接口明确未连接和账号文件尚未同步都需要单独说明。
    */
   const poolStatus = useAsyncAll({upstream: () => upstreamApi.status(groupId)}, [groupId]);
 
@@ -670,7 +682,7 @@ export default function AccountsPage() {
     const addr = String(cur.base_url || '').trim();
     return addr !== '' && addr === String(def.base_url || '').trim();
   }, [groupId, groups, values.pool?.local_group_pool]);
-  const localSingle = sharedInstance ? groups.find((g) => g.id === groupId)?.local_single_account : undefined;
+  const localSingle = sharedInstance ? groups.find((g) => g.id === groupId)?.local_single_account === true : undefined;
 
   /**
    * 按当前版本过滤。
@@ -685,11 +697,20 @@ export default function AccountsPage() {
   );
   const routable = useMemo(() => visible.filter((a) =>
     !isRealmUnavailable(a) && !isAccountAmbiguous(a) && !confirmingLogins.has(a.uid)), [visible, confirmingLogins]);
+  const statusIssue = useMemo(() => poolStatus.isInitialLoading ? null : upstreamStatusIssue(upstream, routable),
+    [poolStatus.isInitialLoading, upstream, routable]);
   useEffect(() => {
     if (taskTarget && !routable.some((a) => accountSessionKey(a) === accountSessionKey(taskTarget))) {
       setTaskTarget(null);
     }
   }, [routable, taskTarget]);
+  // 只用当前名单中的账号打开。换组、换版、换证或账号消失时同步卸载，丢弃旧响应。
+  const flowAccount = flowTarget && groupInfo?.manageable
+    ? visible.find(a => accountSessionKey(a) === flowTarget.key && !isAccountAmbiguous(a))
+    : null;
+  useEffect(() => {
+    if (flowTarget && !flowAccount) setFlowTarget(null);
+  }, [flowTarget, flowAccount]);
 
   /**
    * 各状态组（外加「全部」）的条数，给筛选按钮上的数字。
@@ -1285,7 +1306,7 @@ export default function AccountsPage() {
     }
     if (tier === 'manualDisabled') {
       // 上游状态位停用（issue #45）：同样中性灰，但提示文案不同——这条是
-      // 「还在池里、签到与保活照常」，与上一条「完全退出账号池」差别很大，
+      // 状态位停用与改名退池对上游自动任务的影响不同，
       // 用户看不出机制差别，必须写清楚。停用原因也一并带上。
       const reason = String(a.manual_reason || '');
       const nl = String.fromCharCode(10);
@@ -1309,7 +1330,7 @@ export default function AccountsPage() {
         <Badge
           variant="secondary"
           className="rounded-full text-muted-foreground"
-          title={t('accounts.badgeUnknownTitle')}
+          title={t(availabilityTitleKey(tier, a) ?? 'accounts.badgeUnknownTitle')}
         >
           {label}
         </Badge>
@@ -1487,10 +1508,11 @@ export default function AccountsPage() {
           : 'text-foreground';
     return (
       // 余额与来源放在首行，到期提示固定放在下方并左对齐。
-      <span className="inline-flex max-w-full flex-col items-start gap-1.5">
-        <span className="inline-flex max-w-full flex-wrap items-center gap-1.5">
-          <span className={`text-xs font-medium tabular-nums ${tone}`} title={t('accounts.creditsTitle')}>
-            {fmtNumber(value)}
+      <span className="inline-flex min-w-0 max-w-full flex-col items-start gap-1.5">
+        <span className="inline-flex min-w-0 max-w-full flex-wrap items-center gap-1.5">
+          <span className={`min-w-0 text-xs font-medium tabular-nums whitespace-normal [overflow-wrap:anywhere] ${tone}`}
+            title={`${t('accounts.creditsTitle')}\n${fmtCreditDetail(value)}`}>
+            {fmtCreditAmount(value)}
           </span>
           {fromSnapshot ? (
             <span
@@ -1519,14 +1541,17 @@ export default function AccountsPage() {
           )}
           {usage}
         </span>
-        <CreditCountdown expiries={fromSnapshot ? undefined : meta?.expiries} />
+        <CreditCountdown expiries={fromSnapshot ? undefined : meta?.expiries} dailyGroup={dailyGroup} />
       </span>
     );
   }
 
   function renderCredits(a: Account) {
     const balance = renderBalance(a);
-    if (!isAdmin || !a.file || groupInfo?.manageable === false) return balance;
+    if (!a.file || groupInfo?.manageable === false) return balance;
+    const canRead = groupInfo?.manageable && !!a.account_revision && !!a.uid &&
+      !isAccountAmbiguous(a) && !confirmingLogins.has(a.uid);
+    if (!canRead && !isAdmin) return balance;
     const points = a.credit_reserve ?? 0;
     const label = t('accounts.creditReserveTitle');
     const enabled = points > 0 || (a.active_credit_reserve ?? 0) > 0;
@@ -1537,24 +1562,37 @@ export default function AccountsPage() {
     return (
       <div className="flex min-w-0 max-w-full flex-col items-start gap-0.5">
         {balance}
-        <button
-          type="button"
-          aria-haspopup="dialog"
-          title={hint}
-          disabled={busyFile === a.file}
-          onClick={() => setReserveTarget({account: a, upstreamId: groupId})}
-          className={
-            'inline-flex min-h-7 max-w-full items-center gap-1 rounded-sm text-left text-xs tabular-nums ' +
-            'whitespace-normal hover:text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring ' +
-            (points > 0 ? 'font-medium text-foreground' : 'text-muted-foreground')
-          }
-        >
-          <Icon aria-hidden="true" className="size-3.5 shrink-0" />
-          <span className="min-w-0 break-words">
-            {label}{points > 0 && <> <span className="inline-block">{fmtNumber(points)}</span></>}
-            {enabled && <span className="sr-only"> {hint}</span>}
-          </span>
-        </button>
+        <div className="flex max-w-full flex-wrap items-center gap-x-2">
+          {canRead && (
+            <button type="button" aria-haspopup="dialog"
+              className="inline-flex min-h-7 max-w-full items-center gap-1 rounded-sm text-start text-xs whitespace-normal text-muted-foreground hover:text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring"
+              title={t('creditFlow.title')}
+              onClick={event => setFlowTarget({key: accountSessionKey(a), trigger: event.currentTarget})}>
+              <ListOrdered aria-hidden className="size-3.5 shrink-0" />
+              {t('creditFlow.trigger')}
+            </button>
+          )}
+          {isAdmin && (
+            <button
+              type="button"
+              aria-haspopup="dialog"
+              title={hint}
+              disabled={busyFile === a.file}
+              onClick={() => setReserveTarget({account: a, upstreamId: groupId})}
+              className={
+                'inline-flex min-h-7 max-w-full items-center gap-1 rounded-sm text-left text-xs tabular-nums ' +
+                'whitespace-normal hover:text-primary hover:underline focus-visible:outline-2 focus-visible:outline-ring ' +
+                (points > 0 ? 'font-medium text-foreground' : 'text-muted-foreground')
+              }
+            >
+              <Icon aria-hidden="true" className="size-3.5 shrink-0" />
+              <span className="min-w-0 break-words">
+                {label}{points > 0 && <> <span className="inline-block">{fmtNumber(points)}</span></>}
+                {enabled && <span className="sr-only"> {hint}</span>}
+              </span>
+            </button>
+          )}
+        </div>
       </div>
     );
   }
@@ -1562,7 +1600,9 @@ export default function AccountsPage() {
   useEffect(() => {
     let active = true;
     accountApi.proxies().then((data) => {
-      if (active) setProxyRoutes(data.routes);
+      if (!active) return;
+      setProxyRoutes(data.routes);
+      setProxyRegions(data.regions);
     }).catch((error) => { if (active) notify.err(errText(error)); });
     return () => { active = false; };
   }, []);
@@ -1602,9 +1642,9 @@ export default function AccountsPage() {
         <SelectContent>
           <SelectItem value="default">{t('accounts.proxyDirect')}</SelectItem>
           <SelectItem value="__direct__">{t('accounts.proxyDirectOnly')}</SelectItem>
-          {a.proxy && !(proxyRoutes ?? []).includes(a.proxy) &&
+          {!direct && a.proxy && !(proxyRoutes ?? []).includes(a.proxy) &&
             <SelectItem value={`route:${a.proxy}`}>{a.proxy} ({t('accounts.proxyMissing')})</SelectItem>}
-          {(proxyRoutes ?? []).map((route) => <SelectItem key={route} value={`route:${route}`}>{route}</SelectItem>)}
+          <AccountProxyOptions groups={proxyGroups} />
         </SelectContent>
       </Select>
     );
@@ -1615,7 +1655,7 @@ export default function AccountsPage() {
       return <span className="text-xs text-muted-foreground">{t('accounts.sessionInvalid')}</span>;
     }
     if (a.expires_at <= 0) {
-      return <div className="w-[150px] text-[11px] text-muted-foreground">{t('metric.unknown')}</div>;
+      return <div className="w-[150px] max-w-full text-[11px] whitespace-normal text-muted-foreground">{t('metric.unknown')}</div>;
     }
     const pct = expiryBarPercent(a.remain_seconds, a.ttl_seconds);
     const vis = expiryVisual(a.remain_seconds);
@@ -1624,7 +1664,7 @@ export default function AccountsPage() {
     // 补一行签发时间（≈ 最近一次刷新）才能区分——后者是保活没覆盖到的隐患账号。
     const issued = a.issued_at ?? null;
     return (
-      <div className="w-[150px]">
+      <div className="w-[150px] max-w-full whitespace-normal">
         <div className={`mb-1 text-[11px] font-medium tabular-nums ${vis.textClass}`}>
           {fmtRemain(a.remain_seconds)}
         </div>
@@ -1915,10 +1955,12 @@ export default function AccountsPage() {
           disabled={busy || blockedEnable}
           onClick={() => run(
             a.file,
-            () => accountApi.setDisabled(a.file, !stopped, groupId),
-            // 文案如实反映用的是哪种机制：状态位停用后任务照常，改名停用则全停。
-            stopped ? t('accounts.enabled')
-                    : (viaBit ? t('accounts.manualDisabled') : t('accounts.disabled')),
+            async () => {
+              const result = await accountApi.setDisabled(a.file, !stopped, groupId);
+              return result.ok && result.disabled && result.via === 'manual_disabled'
+                ? {...result, message: t('accounts.manualDisabled')} : result;
+            },
+            stopped ? t('accounts.enabled') : t('accounts.disabled'),
           )}
         >
           {stopped ? <Play className="h-3.5 w-3.5" /> : <Pause className="h-3.5 w-3.5" />}
@@ -2282,8 +2324,9 @@ export default function AccountsPage() {
       {!isInitialLoading && !isInitialFailed && 'pool' in errors && (
         <LoadError message={t('accounts.refreshFailed')} onRetry={reload} />
       )}
-      {upstreamFailed && (
-        <LoadError message={t('accounts.upstreamStatusFailed')} onRetry={reloadStatus} />
+      {statusIssue && (
+        <LoadError message={t(statusIssue)}
+          onRetry={isRefreshing || poolStatus.isRefreshing ? undefined : heartbeatReload} />
       )}
       {groupsFailed && (
         <LoadError message={t('accounts.groupsFailed')} onRetry={reloadGroups} />
@@ -2577,10 +2620,11 @@ export default function AccountsPage() {
               <TableHead className={(isAdmin ? 'pl-1.5' : 'pl-4') + ' w-[15%] text-[11px] text-muted-foreground'}>{t('accounts.colNickname')}</TableHead>
               <TableHead className="w-[13%] text-[11px] text-muted-foreground">UID</TableHead>
               <TableHead className="w-[13%] text-[11px] text-muted-foreground">{t('accounts.colStatus')}</TableHead>
-              <TableHead className="w-[13%] text-[11px] text-muted-foreground">{t('metric.credits')}</TableHead>
+              {/* 小屏表格让操作按钮分行，给积分数字和到期提示留出完整的列宽。 */}
+              <TableHead className="w-[16%] text-[11px] text-muted-foreground xl:w-[13%]">{t('metric.credits')}</TableHead>
               <TableHead className="w-[12%] text-[11px] text-muted-foreground">{t('accounts.colExpiry')}</TableHead>
               {hasProxyUi && <TableHead className="w-[10%] text-[11px] text-muted-foreground">{t('accounts.proxyLine')}</TableHead>}
-              {isAdmin && <TableHead className="w-[330px] whitespace-nowrap pr-4 text-right text-[11px] text-muted-foreground">{t('accounts.colActions')}</TableHead>}
+              {isAdmin && <TableHead className="w-[25%] whitespace-nowrap pr-4 text-right text-[11px] text-muted-foreground xl:w-[330px]">{t('accounts.colActions')}</TableHead>}
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -2789,6 +2833,16 @@ export default function AccountsPage() {
         onSaved={reloadAll}
         upstreamId={groupId}
       />
+      {flowTarget && flowAccount?.account_revision && (
+        <AccountCreditFlowDialog
+          key={flowTarget.key}
+          account={flowAccount}
+          revision={flowAccount.account_revision}
+          upstreamId={groupId}
+          trigger={flowTarget.trigger}
+          onClose={() => setFlowTarget(null)}
+        />
+      )}
       {isAdmin && reserveTarget && reserveTarget.upstreamId === groupId && (
         <AccountCreditReserveDialog
           account={reserveTarget.account}

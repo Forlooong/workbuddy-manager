@@ -18,10 +18,15 @@ REQUIRED = {
     'pool': ('TestGateway401BackoffAndRecovery', 'TestGateway401PersistAndBoundaries',
              'TestGateway401Window', 'TestGateway401ConcurrentRestart', 'TestFullPauseIndependent',
              'TestSharedPoolOptIn', 'TestSharedPoolReload', 'TestSharedPoolConflicts',
-             'TestSharedPoolLoginHold', 'TestSharedPoolWatch', 'TestDelayed401AfterAccountReplacement'),
+             'TestSharedPoolLoginHold', 'TestSharedPoolWatch', 'TestDelayed401AfterAccountReplacement',
+             'TestActiveAccountLateMountAndSnapshot'),
     'server': ('TestGateway401Pool', 'TestGateway401Boundaries', 'TestGateway401ObservedPrefix',
                'TestGateway401Sanitized', 'TestGateway401InFlight', 'TestGateway401SingleRecovery',
-               'TestChatSessionDeadDisables', 'TestTaskCoordination'),
+               'TestChatSessionDeadDisables', 'TestTaskCoordination',
+               'TestEarlyAccessExpiryNextIndependentRequest', 'TestConcurrentEarlyAccessExpirySharesRefresh',
+               'TestEarlyAccessExpiryIgnoresReplacement', 'TestEarlyAccessExpiryWaitAndRejection',
+               'TestEarlyAccessExpiryCannotForceRepeatedExchange', 'TestConcurrentEarlyAccessExpiryUnchangedAccess',
+               'TestConcurrentEarlyAccessExpiryRejectedOnce'),
     'upstream': ('TestGateway401Classification', 'TestTask429Cluster', 'TestTask429Window',
                  'TestTask429State', 'TestTask429Concurrent', 'TestTaskLeaseExpiry'),
     'scheduler': ('TestTask429StopsChain', 'TestTask429BalanceOnly', 'TestTaskCheckinOnce',
@@ -45,8 +50,7 @@ def tree_id(src, order=PurePosixPath):
 
 def test_go(src, env):
     # go test succeeds even if a named test disappeared or was skipped.
-    run = subprocess.run(['go', 'test', '-mod=readonly', '-count=1', '-timeout=3m', '-json',
-                          *(f'./internal/{pkg}' for pkg in REQUIRED)],
+    run = subprocess.run(['go', 'test', '-mod=readonly', '-count=1', '-timeout=3m', '-json', './...'],
                          cwd=src, env=env, stdout=subprocess.PIPE, check=False)
     missing = {('workbuddy2api/internal/' + pkg, test)
                for pkg, tests in REQUIRED.items() for test in tests}

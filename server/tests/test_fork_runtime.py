@@ -432,6 +432,17 @@ class StreamGuard(Fixture):
 
 
 class CoordinationWire(Fixture):
+    def test_incomplete_gateway_status_does_not_authorize_coordination(self):
+        group = {'is_default': True, 'base_url': 'http://localhost/', 'api_key': 'fixture'}
+        def serve(req):
+            self.assertEqual(req.url.path, '/status')
+            return httpx.Response(200, json={'fork_runtime': {'coordination': True}})
+        def client(*args, **kwargs):
+            return httpx.AsyncClient(transport=httpx.MockTransport(serve))
+        with mock.patch.object(config, 'http_client', side_effect=client):
+            request = {'op': 'checkin', 'uid': 'fixture'}
+            self.assertIsNone(asyncio.run(task_gate.exchange(group, request)))
+
     def test_only_advertised_coordinator_receives_requests(self):
         group = {'is_default': True, 'base_url': 'http://localhost/', 'api_key': 'fixture'}
         observed = []
@@ -441,7 +452,8 @@ class CoordinationWire(Fixture):
             self.assertEqual(req.headers['Authorization'], 'Bearer fixture')
             observed.append(req.url.path)
             if req.url.path == '/status':
-                return httpx.Response(200, json={'fork_runtime': {'coordination': active}})
+                return httpx.Response(200, json={'accounts': [], 'total': 0,
+                                                 'fork_runtime': {'coordination': active}})
             self.assertEqual(req.url.path, '/admin/task-coordination')
             self.assertEqual(set(json.loads(req.content)), {'op', 'uid'})
             return httpx.Response(200, json={'lease': '42'})

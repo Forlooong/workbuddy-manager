@@ -19,6 +19,7 @@ function compile(fileName) {
 }
 
 const component = compile('./NativeConfigExport.tsx');
+const dailyCredit = compile('../../../custom/components/DailyCredit.tsx');
 const page = compile('../../../app/(main)/keys/page.tsx');
 const token = 'synthetic-key-for-ui-tests';
 const baseUrl = 'https://panel.invalid/console';
@@ -103,6 +104,7 @@ async function mount(t, {isAdmin = true, bound = 'global', respond = result, cop
     },
   };
   modules['@/components/common/keys/NativeConfigExport'] = component(modules);
+  modules['@/custom/components/DailyCredit'] = dailyCredit(modules);
   const KeysPage = page(modules).default;
   t.mock.method(window.HTMLAnchorElement.prototype, 'click', function () {
     downloads.push({filename: this.download, href: this.href});

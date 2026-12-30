@@ -22,8 +22,7 @@ def git(*args):
     # Only origin writes need authentication. Let gh use the job token for
     # this process, without persisting it in the checkout or passing it on argv.
     if args[:2] == ('push', 'origin'):
-        args = ('-c', 'credential.helper=', '-c',
-                'credential.https://github.com.helper=!gh auth git-credential', *args)
+        args = ('-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential', *args)
     return subprocess.check_output(['git', *args], text=True).strip()
 
 
@@ -69,18 +68,27 @@ def official_release(ref):
             time.sleep(wait)
 
 
+def verification_base():
+    # A resolved merge can contain the next Manager before its first fork tag.
+    versions = re.findall(r"^\s*version='(\d+\.\d+\.\d+)',", git('show', 'HEAD:server/main.py'), re.M)
+    require(len(versions) == 1, 'Expected one stable Manager version')
+    stable = 'v' + versions[0]
+    tags = git('tag', '--merged', 'HEAD', '--list', stable + '.*').splitlines()
+    revision = max((int(tag.rsplit('.', 1)[1]) for tag in tags
+                    if re.fullmatch(re.escape(stable) + r'\.\d+', tag)), default=0)
+    return stable, revision
+
+
 def plan():
     base = git('rev-parse', 'HEAD')
-    require(base == git('rev-parse', 'origin/main'), 'Outdated workflow revision')
     verify = os.getenv('VERIFY_ONLY') == 'true'
-    # Exercise the same pack step in read-only rehearsals. Match main, even
-    # when a newer official release has not yet merged into this fork.
+    main = git('rev-parse', 'origin/main')
+    if verify and os.getenv('GITHUB_REF', '').startswith('refs/heads/codex/resolve-'):
+        git('merge-base', '--is-ancestor', main, base)
+    else:
+        require(base == main, 'Outdated workflow revision')
     if verify:
-        versions = [ref for ref in git('tag', '--merged', 'HEAD', '--list', 'v*').splitlines()
-                    if re.fullmatch(VERSION + r'\.\d+', ref)]
-        require(versions, 'No stable fork base for verification')
-        current = max(versions, key=lambda v: tuple(map(int, v[1:].split('.'))))
-        stable, revision = current.rsplit('.', 1)
+        stable, revision = verification_base()
     rel = official_release('tags/' + stable if verify else 'latest')
     tag = rel['tag_name']
     target = version(tag)
@@ -88,13 +96,14 @@ def plan():
     pkg, = [a for a in rel['assets'] if a['name'] == f'workbuddy-manager-{tag}.tar.gz']
     digest = pkg['digest']
     require(re.fullmatch(r'sha256:[a-f0-9]{64}', digest), 'Missing official package digest')
-    if verify:
-        require(tag == stable, 'Wrong upstream version for verification')
-        print('Testing current main including Go packaging, without publishing')
-        output(candidate=base, upstream=tag, release=f'{tag}.{int(revision) + 1}', digest=digest[7:])
-        return
     git('fetch', '--no-tags', f'https://github.com/{UPSTREAM}.git', 'refs/tags/' + tag)
     upstream = git('rev-parse', 'FETCH_HEAD^{commit}')
+    if verify:
+        require(tag == stable, 'Wrong upstream version for verification')
+        git('merge-base', '--is-ancestor', upstream, base)
+        print('Testing the integrated tree including Go packaging, without publishing')
+        output(candidate=base, upstream=tag, release=f'{tag}.{revision + 1}', digest=digest[7:])
+        return
     versions = []
     for ref in git('tag', '--list', 'v*').splitlines():
         if re.fullmatch(VERSION + r'\.\d+', ref):
