@@ -115,11 +115,15 @@ class BillingReauthTest(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(credits._session_dead_raw())
 
     async def test_bare_401_is_only_a_temporary_hold(self):
-        for i, text in enumerate(('', 'unauthorized', '{}', '<html>APISIX</html>')):
+        for i, text in enumerate(('', 'unauthorized', '{}', '{"trace_id":"note-12153"}',
+                                  '{"code":0,"data":{"credit":99}}', '<html>APISIX</html>')):
             uid = f'uncertain-{i}'
             self.response = lambda: httpx.Response(401, text=text)
             for _ in range(2):
-                self.assertFalse((await self.query(uid))[0])
+                ok, value, message, *_ = await self.query(uid)
+                self.assertFalse(ok)
+                self.assertIsNone(value)
+                self.assertIn('auth_gateway_unavailable' if text.startswith('<') else 'code=401', message)
                 self.now += 60
             self.assertNotIn(uid, credits.session_dead_uids())
             self.assertEqual(credits.hold_kinds().get(uid), 'gateway')

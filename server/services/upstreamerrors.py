@@ -266,9 +266,8 @@ def auth_signal(status: int, text: str | bytes, headers=None, *, access_only: bo
         return 'token_expired'
     if codes & {'401', 'auth_rejected', 'unauthorized', 'invalid_token'}:
         return 'auth_rejected'
-    if status == 401:
-        # 查分会累计会话拒绝次数。仅有 HTTP 状态的中间层响应只能短暂停查。
-        return 'auth_gateway_unavailable' if require_evidence else 'auth_rejected'
+    if status == 401 and not require_evidence:
+        return 'auth_rejected'
     return ''
 
 
