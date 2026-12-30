@@ -6,6 +6,7 @@ import * as runtime from 'react/jsx-runtime';
 import {JSDOM} from 'jsdom';
 import ts from 'typescript';
 import {requestLogDiagnosis} from './request-log-hint.ts';
+import * as beijing from './beijing-time.ts';
 
 const page = readFileSync(new URL('../app/(main)/logs/page.tsx', import.meta.url), 'utf8');
 const card = page.match(/\{diagnosis && \(\s*<aside[\s\S]*?<\/aside>\s*\)\}/);
@@ -55,6 +56,7 @@ test('clipboard permission denial still permits selecting the redacted diagnosis
       react: React, 'react/jsx-runtime': runtime,
       'lucide-react': {Check: icon, Copy: icon, Loader2: icon, Share2: icon},
       '@/lib/i18n': {t, intlLocale: () => 'zh-CN'},
+      '@/lib/beijing-time': beijing,
       '@/lib/i18n/provider': {useT: () => t},
       '@/lib/toast': {notify: {ok: (...args) => notices.push(args), err: (...args) => notices.push(args)}},
       '@/lib/utils': {cn: (...args) => args.filter(Boolean).join(' ')},

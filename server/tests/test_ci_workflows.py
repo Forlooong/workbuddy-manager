@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import os
+import runpy
 import shutil
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import yaml
 
@@ -15,6 +17,30 @@ _WORKFLOWS = Path(__file__).resolve().parents[2] / '.github' / 'workflows'
 
 
 class WorkflowTest(unittest.TestCase):
+    def test_fork_has_one_release_owner(self) -> None:
+        # Fork tags point at an already verified archive. The upstream release
+        # and image workflows must never create a second draft or promote it.
+        for name, job in [('release', 'release'), ('publish-images', 'promote')]:
+            workflow = yaml.safe_load((_WORKFLOWS / f'{name}.yml').read_text(encoding='utf-8'))
+            self.assertIn("github.repository == 'ithtelab/workbuddy-manager'",
+                          workflow['jobs'][job].get('if', ''), name)
+        stable = yaml.safe_load((_WORKFLOWS / 'fork-stable.yml').read_text(encoding='utf-8'))
+        jobs = stable['jobs']
+        self.assertIn('check', jobs['publish']['needs'])
+        self.assertIn('!inputs.verify_only', jobs['publish']['if'])
+        self.assertIn("github.ref == 'refs/heads/main'", jobs['publish']['if'])
+        self.assertIn("inputs.verify_only && startsWith(github.ref, 'refs/heads/codex/resolve-')",
+                      jobs['prepare']['if'])
+        self.assertTrue(any('unittest discover -s server/tests -t .' in s.get('run', '')
+                            for s in jobs['check']['steps']))
+
+    def test_rehearsal_matches_integrated_source_even_before_first_fork_tag(self) -> None:
+        select = runpy.run_path(str(_WORKFLOWS.parents[1] / 'fork-ci/plan.py'))['verification_base']
+        for tags, expected in [('v2.16.1.2', 0), ('v2.19.2.1\nv2.19.2.11\nv2.19.2.8', 11)]:
+            with patch.dict(select.__globals__, git=unittest.mock.Mock(
+                    side_effect=["    version='2.19.2',", tags])):
+                self.assertEqual(select(), ('v2.19.2', expected))
+
     def test_checkouts_do_not_persist_credentials(self) -> None:
         for path in _WORKFLOWS.glob('*.yml'):
             workflow = yaml.safe_load(path.read_text(encoding='utf-8'))
@@ -31,7 +57,7 @@ class WorkflowTest(unittest.TestCase):
             step = next(s for s in steps if s.get('id') == 'vars')
             self.assertIn('TAG', step['env'])
             self.assertNotIn('${{', step['run'], '外部输入只能通过环境变量传入脚本')
-            for tag in ('v2.12.13', 'v2.13.0-rc.1', '', 'main', 'v1/2/3', 'v2.0.0\nextra=1',
+            for tag in ('v2.12.13', 'v2.13.0-rc.1', 'v2.16.1.2', '', 'main', 'v1/2/3', 'v2.0.0\nextra=1',
                         'v1.0.0-' + 'x' * 115):
                 with self.subTest(workflow=name, tag=tag), tempfile.TemporaryDirectory() as tmp:
                     result = subprocess.run(

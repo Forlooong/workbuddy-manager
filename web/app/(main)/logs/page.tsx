@@ -3,14 +3,8 @@
 import {useCallback, useRef, useState} from 'react';
 import {ScrollText, RotateCcw, Trash2, ChevronLeft, ChevronRight, TriangleAlert} from 'lucide-react';
 import {useHeartbeat} from '@/lib/use-heartbeat';
-<<<<<<< HEAD
 import {RuntimeSummary} from '@/custom/components/RuntimeSummary';
-import {requestLogHint} from '@/lib/request-log-hint';
-||||||| 12e443c6
-import {requestLogHint} from '@/lib/request-log-hint';
-=======
 import {requestLogDiagnosis} from '@/lib/request-log-hint';
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
 import {notify} from '@/lib/toast';
 import {keyApi, logApi, accountApi} from '@/lib/api';
 import {useAsyncAll} from '@/lib/use-async-data';

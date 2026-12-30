@@ -501,16 +501,11 @@ export const accountApi = {
           to: {id: number | null; name: string}}>(
       `/api/accounts/${encodeURIComponent(file)}/move${groupQs(upstreamId)}`,
       {to_upstream_id: toUpstreamId}),
-<<<<<<< HEAD
-  /** 临时禁用 / 启用账号（issue #21）：改文件名 + 触发上游重载。 */
+  /** 完全暂停或恢复该账号。 */
   setFullPause: (file: string, uid: string, paused: boolean, upstreamId?: number | null) =>
     post<{ok: boolean; paused: boolean}>(
       `/api/accounts/${encodeURIComponent(file)}/full-pause${groupQs(upstreamId)}`, {uid, paused}),
-||||||| 12e443c6
-  /** 临时禁用 / 启用账号（issue #21）：改文件名 + 触发上游重载。 */
-=======
   /** 上游状态位和改名停用对自动任务的影响不同，以服务端的实际操作为准。 */
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
   setDisabled: (file: string, disabled: boolean, upstreamId?: number | null) =>
     post<{ok: boolean; file: string; disabled: boolean; changed: boolean; via?: 'manual_disabled' | 'rename';
           reload_triggered: boolean; message: string}>(

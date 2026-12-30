@@ -2051,46 +2051,14 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
 
                 while '\n' in pending:
                     line, pending = pending.split('\n', 1)
-<<<<<<< HEAD
-                    line = line.strip()
-                    if not line.startswith('data:'):
-                        continue
-                    raw = line[5:].strip()
-                    if not raw or raw == '[DONE]':
-                        if raw == '[DONE]':
-                            observed.done = True
-                        continue
-                    try:
-                        obj = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if not isinstance(obj, dict):
-||||||| 12e443c6
-                    line = line.strip()
-                    if not line.startswith('data:'):
-                        continue
-                    raw = line[5:].strip()
-                    if not raw or raw == '[DONE]':
-                        continue
-                    try:
-                        obj = json.loads(raw)
-                    except ValueError:
-                        continue
-                    if not isinstance(obj, dict):
-=======
                     parsed = events.line(line)
                     if events.overflow:
                         error_text = '上游响应异常：数据流事件超限'
                         break
                     if not parsed:
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
                         continue
-<<<<<<< HEAD
-                    observed.frame(obj)
-||||||| 12e443c6
-=======
                     obj, _ = parsed
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
+                    observed.frame(obj)
 
                     # 上游可能**中途**回 error 帧（形如 {"error":{...}}，无 choices）
                     err_obj = gateway._stream_event_error(obj, getattr(resp, 'headers', None))
@@ -2155,7 +2123,8 @@ async def _handle(request: Request) -> JSONResponse | StreamingResponse:
             raise
         finally:
             with gateway._shielded_cleanup():
-                await stream_result.close(resp, client)
+                await gateway._close_upstream(resp, client)
+                observed.done |= events.done
                 latency = int((time.time() - started) * 1000)
                 if error_text == gateway.CLIENT_DISCONNECTED:
                     logger.warning(

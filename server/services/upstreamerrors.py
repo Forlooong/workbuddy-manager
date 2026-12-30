@@ -191,7 +191,8 @@ def _auth_fields(obj: dict, codes: set[str], messages: list[str]) -> None:
                 messages.append(item[:2048].casefold())
 
 
-def auth_signal(status: int, text: str | bytes, headers=None, *, access_only: bool = False) -> str:
+def auth_signal(status: int, text: str | bytes, headers=None, *, access_only: bool = False,
+                require_evidence: bool = False) -> str:
     """区分凭据拒绝与认证网关故障。后者只终止本次请求，不写入账号状态。"""
     if status not in (200, 400, 401, 403):
         return ''
@@ -263,8 +264,11 @@ def auth_signal(status: int, text: str | bytes, headers=None, *, access_only: bo
                     or not _access_envelope_allows(text)):
                 return 'auth_rejected'
         return 'token_expired'
-    if status == 401 or codes & {'401', 'auth_rejected', 'unauthorized', 'invalid_token'}:
+    if codes & {'401', 'auth_rejected', 'unauthorized', 'invalid_token'}:
         return 'auth_rejected'
+    if status == 401:
+        # 查分会累计会话拒绝次数。仅有 HTTP 状态的中间层响应只能短暂停查。
+        return 'auth_gateway_unavailable' if require_evidence else 'auth_rejected'
     return ''
 
 

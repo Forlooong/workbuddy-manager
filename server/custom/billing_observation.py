@@ -33,7 +33,7 @@ def capture():
         _current.reset(token)
 
 
-def observe(response, signal=''):
+def observe(response, signal='', *, limited=False):
     """Record upstream-normalized evidence. Only allowlisted fields leave this call."""
     event = _current.get()
     if event is None:
@@ -43,7 +43,7 @@ def observe(response, signal=''):
         return
     event.clear()
     event['http'] = status
-    if status == 429:
+    if status == 429 or limited:
         event['kind'] = 'limited'
         return
     if status == 407 or status >= 500 or status in (408, 425):
@@ -59,7 +59,8 @@ def observe(response, signal=''):
             event['code'] = code
         if body.get('error') == 'invalid_grant' and status in (200, 400, 401):
             event['code'] = 'invalid_grant'
-    kind = category(signal)
+    # 查分已校验业务码和 Bearer 挑战。续期单独使用 category，保留其临时保护。
+    kind = 'session' if signal == 'auth_rejected' else category(signal)
     if kind:
         event['kind'] = kind
 
@@ -144,7 +145,7 @@ def remember(uid, source, category, observation=None, *, was_held=False, directo
             records[key] = (previous + [entry])[-_DEPTH:]
             db.set_setting(_KEY, dict(list(records.items())[-_LIMIT:]))
         from ..services import accountcache
-        accountcache.clear()
+        accountcache.invalidate_billing()
     except Exception:
         logger.warning('Billing diagnostic not saved')
 

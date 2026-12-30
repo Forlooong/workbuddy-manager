@@ -370,14 +370,8 @@ export function isFullyPaused(a: Account): boolean {
 }
 
 export function canCheckin(a: Account, mode: 'single' | 'batch'): boolean {
-<<<<<<< HEAD
   if (isFullyPaused(a) || a.session_review || a.session_restricted) return false;
-  if (isRealmUnavailable(a) || isAccountAmbiguous(a) || a.checkin_supported === false || a.disabled || isAccountBanned(a) || sessionInvalid(a)
-||||||| 12e443c6
-  if (isRealmUnavailable(a) || isAccountAmbiguous(a) || a.checkin_supported === false || a.disabled || isAccountBanned(a) || sessionInvalid(a)
-=======
   if (a.poolSessionMismatch || isRealmUnavailable(a) || isAccountAmbiguous(a) || a.checkin_supported === false || a.disabled || isAccountBanned(a) || sessionInvalid(a)
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
       || authCooling(a) || creditQueryRestricted(a) || a.is_expired) return false;
   if (mode === 'single' && !String(a.uid ?? '').trim()) return false;
   if (a.refresh_risk?.needs_review || (a.refresh_risk?.until ?? 0) * 1000 > Date.now()) return false;
@@ -535,13 +529,7 @@ type CreditAccount = Account & {creditKey?: string; creditRevisionMismatch?: boo
 
 // 即使限制状态优先显示、不能通过重登解除，已标为失效的旧会话余额仍须作废。
 function staleBalance(a: Account) {
-<<<<<<< HEAD
-  return a.session_review === true || a.session_restricted === true || isAccountAmbiguous(a) || a.needs_relogin === true || sessionInvalid(a) || authCooling(a) || creditQueryRestricted(a)
-||||||| 12e443c6
-  return isAccountAmbiguous(a) || a.needs_relogin === true || sessionInvalid(a) || authCooling(a) || creditQueryRestricted(a)
-=======
-  return a.poolSessionMismatch === true || isAccountAmbiguous(a) || a.needs_relogin === true || sessionInvalid(a) || authCooling(a) || creditQueryRestricted(a)
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
+  return a.poolSessionMismatch === true || a.session_review === true || a.session_restricted === true || isAccountAmbiguous(a) || a.needs_relogin === true || sessionInvalid(a) || authCooling(a) || creditQueryRestricted(a)
     || (isRealmUnavailable(a) && authStatus(a) != null);
 }
 

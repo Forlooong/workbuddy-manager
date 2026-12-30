@@ -12,7 +12,7 @@
 #     核对」这段时间用户看不到这个版本，避免了「点了更新却拿到半成品」
 #     （issue #127/#129 就是那个窗口期）。维护者核对后执行
 #     `gh release edit <tag> --draft=false` 发布。
-#   * 2026-10-14 起不再有「维护者离线私钥签名」这一步 —— 取舍与边界见
+#   * CI 不持有签名私钥。当前更新器核对摘要，旧版兼容签名由维护者离线处理，见
 #     docs/release-signing.md。
 name: Release
 
@@ -28,11 +28,7 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: write
-  # 推容器镜像到 GHCR 需要显式声明 packages: write —— 只给 contents 会被拒
-  # （实测报错：denied: installation not allowed to Create organization package）。
-  packages: write
+permissions: {}
 
 # 同一 tag 只允许一个发版作业在跑：并发重跑会互相覆盖 Release 资产与
 # `:latest`/版本镜像 tag（2026-11-28 审查 H3）。不取消进行中的那一次。
@@ -42,25 +38,35 @@ concurrency:
 
 jobs:
   release:
+    # Fork archives and their four-part tags belong to fork-stable.yml.
+    if: github.repository == 'ithtelab/workbuddy-manager'
+    permissions:
+      contents: write
+      packages: write
     runs-on: ubuntu-latest
-    # 供后面的 installer 作业复用同一个 tag（workflow_dispatch 时 tag 来自输入）
+    # 手工补建时，工作流所在分支的 SHA 可能与实际发布标签不同。
     outputs:
       tag: ${{ steps.vars.outputs.tag }}
+      commit: ${{ steps.source.outputs.commit }}
     steps:
       - name: 解析版本号
         id: vars
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF#refs/tags/}"
+          # 标签也用于目录名、步骤输出和 staging-<版本>（最多 128 字节）。
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ || ${#TAG} -gt 121 ]]; then
+            echo "::error::请使用 vX.Y.Z 格式的版本标签"
+            exit 1
           fi
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
-          echo "version=${TAG#v}" >> $GITHUB_OUTPUT
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
 
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        id: source
         with:
-          ref: ${{ steps.vars.outputs.tag }}
+          ref: refs/tags/${{ steps.vars.outputs.tag }}
+          persist-credentials: false
           fetch-depth: 0
 
       - name: 安装 Node
@@ -117,7 +123,7 @@ jobs:
           # server/tests/test_docs_packaging.py 双向守着（README 链到的必须
           # 在名单里；名单里不许有 README 链不到的）。
           # docs-pack:begin
-          DOCS_LIST="usage.md features.md screenshots.md development.md security-notes.md api-tokens.md api-traffic-tap.md web-search-passthrough.md account-proxy-routes.md SECURITY-AUDIT.md release-signing.md watchdog.md qq-bot.md"
+          DOCS_LIST="usage.md features.md model-prompts.md screenshots.md development.md security-notes.md api-tokens.md api-traffic-tap.md web-search-passthrough.md account-proxy-routes.md SECURITY-AUDIT.md release-signing.md watchdog.md qq-bot.md image-budget.md"
           mkdir -p "$STAGE/docs"
           for f in $DOCS_LIST; do
             cp "docs/$f" "$STAGE/docs/" || { echo "::error::发布包缺少用户文档 docs/$f"; exit 1; }
@@ -152,9 +158,17 @@ jobs:
           # `.upstream-id` 时必须让发布失败，不能发出一个用户无法更新上游的包。
           UPSTREAM_SRC_URL="${UPSTREAM_SRC_URL:-https://github.com/${{ github.repository }}/releases/download/upstream-src/workbuddy2api-src.tar.gz}"
           mkdir -p "$STAGE/upstream"
-          if curl -fsSL --retry 3 --retry-delay 2 --max-time 120 \
-                 "$UPSTREAM_SRC_URL" -o /tmp/upstream-src.tar.gz \
-             && tar -xzf /tmp/upstream-src.tar.gz -C "$STAGE/upstream" --strip-components=1 \
+          # 在解压和运行任何上游代码之前，先核验此提交审核过的附件。
+          EXPECTED_SHA="$(jq -er '.sha256 | select(test("^[a-f0-9]{64}$"))' dev/upstream-source.json)"
+          EXPECTED_ID="$(jq -er '.upstream_id | select(test("^[a-f0-9]{64}$"))' dev/upstream-source.json)"
+          SRC="$RUNNER_TEMP/workbuddy2api-src.tar.gz"
+          curl -fsSL --proto '=https' --proto-redir '=https' --retry 3 --retry-delay 2 --max-time 120 \
+            "$UPSTREAM_SRC_URL" -o "$SRC"
+          if [ "$(sha256sum "$SRC" | cut -d' ' -f1)" != "$EXPECTED_SHA" ]; then
+            echo "::error::上游源码附件与当前版本记录的摘要不符，已停止打包。"
+            exit 1
+          fi
+          if tar -xzf "$SRC" -C "$STAGE/upstream" --strip-components=1 \
              && [ -f "$STAGE/upstream/docker-compose.yml" ]; then
             echo "已内嵌上游源码：$(find "$STAGE/upstream" -type f | wc -l) 个文件"
             echo "has_upstream=1" >> $GITHUB_OUTPUT
@@ -170,6 +184,15 @@ jobs:
           # 面板读本机容器的镜像 label 即可判断「镜像部署且与本次发布同源」，
           # 不再要求镜像部署用户的磁盘上有源码目录（issue #254）。
           UPSTREAM_ID="$(cat "$STAGE/upstream/.upstream-id")"
+          UPSTREAM_ID="${UPSTREAM_ID%$'\r'}"
+          if [[ "$UPSTREAM_ID" != "$EXPECTED_ID" ]]; then
+            echo "::error::上游源码标识与当前版本不匹配。"
+            exit 1
+          fi
+          if [[ ! "$UPSTREAM_ID" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::包内 upstream/.upstream-id 应为 64 位小写十六进制标识"
+            exit 1
+          fi
           echo "upstream_id=$UPSTREAM_ID" >> $GITHUB_OUTPUT
           # 写入版本标记：管理端「系统更新」页与安装流程据此显示当前版本
           echo "${TAG}" > "$STAGE/.version"
@@ -199,7 +222,7 @@ jobs:
         if: steps.pack.outputs.has_upstream == '1'
         uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
-          go-version-file: ${{ steps.pack.outputs.stage }}/upstream/go.mod
+          go-version: '1.27.5'
           cache: false
 
       # 发布前把「随包上游」当成一次真正的构建来验：补丁是否齐全、能否编译、
@@ -401,20 +424,19 @@ jobs:
       # 只能靠 QEMU 模拟跑，或者干脆报 `no matching manifest for linux/arm64`。
       # 两个架构合并成一个 manifest list，用户 `docker pull` 时按自身架构自动选。
       #
-      # 注意：镜像不由本项目做额外签名，发布包（tar.gz）也一样 —— 两者都依赖
-      # GitHub / GHCR 账号安全与传输层的 HTTPS，README 与 docs/release-signing.md
-      # 里如实说明了这层信任边界（2026-10-14 起取消了原来的离线私钥签名）。
+      # 镜像没有额外签名。当前更新器核对发布包摘要和大小，两者均依赖
+      # GitHub / GHCR 账号安全与传输层的 HTTPS，详见 docs/release-signing.md。
       - name: 解析镜像名
         # GHCR 要求仓库名全小写，而 repository_owner 可能含大写。
         # build-push-action 的 tags 里没法做大小写转换，先在这里算好。
         if: github.event_name == 'push' || inputs.tag != ''
         id: image
         run: |
-          IMAGE="ghcr.io/${{ github.repository_owner }}/workbuddy-manager"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/workbuddy-manager"
           echo "name=${IMAGE,,}" >> $GITHUB_OUTPUT
           # 上游镜像名也给一份（全小写）：has_upstream=0 时后面的“解析上游镜像名”
           # 步骤会被跳过，但管理端构建仍需要这个名字拼 fallback。
-          UPSTREAM="ghcr.io/${{ github.repository_owner }}/workbuddy2api"
+          UPSTREAM="ghcr.io/${GITHUB_REPOSITORY_OWNER}/workbuddy2api"
           echo "upstream_name=${UPSTREAM,,}" >> $GITHUB_OUTPUT
 
       # 下面这几步与镜像构建同属「附属产物」链路，一并加 continue-on-error：
@@ -445,7 +467,7 @@ jobs:
         if: steps.pack.outputs.has_upstream == '1' && (github.event_name == 'push' || inputs.tag != '')
         id: upstream_image
         run: |
-          IMAGE="ghcr.io/${{ github.repository_owner }}/workbuddy2api"
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER}/workbuddy2api"
           echo "name=${IMAGE,,}" >> $GITHUB_OUTPUT
 
       - name: 构建并推送上游镜像（amd64 + arm64）
@@ -463,7 +485,7 @@ jobs:
           # （2026-11-28 审查 H3）。
           tags: |
             ${{ steps.upstream_image.outputs.name }}:staging-${{ steps.vars.outputs.version }}
-            ${{ steps.upstream_image.outputs.name }}:sha-${{ github.sha }}
+            ${{ steps.upstream_image.outputs.name }}:sha-${{ steps.source.outputs.commit }}
           labels: |
             org.opencontainers.image.version=${{ steps.vars.outputs.version }}
             dev.workbuddy.upstream-id=${{ steps.pack.outputs.upstream_id }}
@@ -503,7 +525,7 @@ jobs:
           # 正式发布后提升（2026-11-28 审查 H3）。
           tags: |
             ${{ steps.image.outputs.name }}:staging-${{ steps.vars.outputs.version }}
-            ${{ steps.image.outputs.name }}:sha-${{ github.sha }}
+            ${{ steps.image.outputs.name }}:sha-${{ steps.source.outputs.commit }}
           # 关掉 provenance 证明：它会在 manifest list 里塞入 attestation 条目，
           # 某些旧版 Docker（< 25）拉取时会报 unknown/unknown platform。
           # 本项目不依赖该证明，关掉换来更干净的索引。
@@ -553,8 +575,8 @@ jobs:
 
           > 用户侧一键更新（deploy/update.py）会核对发布页给的 sha256 与文件大小，
           > 不符即拒绝安装。**发布**是让版本对用户生效的那一步，漏了它用户永远
-          > 看不到这个版本。2026-10-14 起不再有「维护者离线私钥签名」这一步，
-          > 取舍见 docs/release-signing.md。
+          > 看不到这个版本。若需兼容 v1.0.85 及更早的更新器，发布前请在本机补签并
+          > 验签，详见 docs/release-process.md。
 
           部署方式（解压后）：
           ```bash
@@ -588,11 +610,14 @@ jobs:
   # uv.exe 兜底（首次启动联网准备环境），不阻断出包。
   installer:
     needs: release
+    permissions:
+      contents: write
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ needs.release.outputs.tag }}
+          ref: ${{ needs.release.outputs.commit }}
+          persist-credentials: false
           # build.ps1 用 git describe 取版本号写进 exe 的文件属性
           fetch-depth: 0
 
@@ -611,6 +636,13 @@ jobs:
           $has = Test-Path 'windows/launcher/build.ps1'
           "has_launcher=$($has.ToString().ToLower())" | Out-File -Append -Encoding utf8 $env:GITHUB_OUTPUT
           if (-not $has) { "::warning::这个 tag 里没有 windows/launcher，跳过安装器构建" }
+
+      - name: 安装与网关镜像相同的 Go 版本
+        if: steps.check.outputs.has_launcher == 'true'
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: '1.27.5'
+          cache: false
 
       - name: 构建安装器（含上游编译与预置运行时）
         if: steps.check.outputs.has_launcher == 'true'

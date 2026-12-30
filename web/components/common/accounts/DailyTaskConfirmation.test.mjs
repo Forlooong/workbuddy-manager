@@ -7,6 +7,7 @@ import * as runtime from 'react/jsx-runtime';
 import ts from 'typescript';
 import * as schedule from '../../../lib/upstream-schedule.ts';
 import * as validation from '../../../lib/schedule-validation.ts';
+import * as beijing from '../../../lib/beijing-time.ts';
 
 function compile(path, modules) {
   const code = ts.transpileModule(readFileSync(new URL(path, import.meta.url), 'utf8'), {
@@ -55,7 +56,7 @@ async function mountTasks(t, {upstream, checkin, realm = 'cn', scheduler = null}
         return {data: {available: true, schedule: structuredClone(upstream)}};
       }
       assert.equal(url, '/api/accounts/daily-plan/run');
-      plan[body.task].last_run = new Date().toLocaleDateString('sv-SE') + '-09';
+      plan[body.task].last_run = beijing.beijingDayKey() + '-09';
       return {data: {ok: true, message: 'ok', task: body.task, plan: structuredClone(plan)}};
     },
     put: async (url, body) => {
@@ -75,6 +76,7 @@ async function mountTasks(t, {upstream, checkin, realm = 'cn', scheduler = null}
   api.accountApi.refreshPlan = async () => ({enabled: false, interval_days: 5, hour: 9});
   api.settingsApi.upstream = async () => ({available: !!upstream, schedule: structuredClone(upstream)});
   const modules = {
+    '@/lib/beijing-time': beijing,
     react: React, 'react/jsx-runtime': runtime, 'lucide-react': blank,
     '@/lib/api': api, '@/lib/upstream-schedule': schedule, '@/lib/toast': {notify: blank},
     '@/lib/base-path': {BASE_PATH: ''}, '@/lib/schedule-validation': validation, '@/lib/i18n/rich-text': blank,

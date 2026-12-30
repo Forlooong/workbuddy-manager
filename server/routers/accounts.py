@@ -2572,7 +2572,7 @@ async def account_credits(
     auth = _auth_dict(raw, base_dir)
     auth['_credit_file'] = filename
     ok, value, message, cached, age, expiries = await creditsvc.get_credits(
-        dict(auth, _credit_source='verify' if force else 'panel', _strict_credits=True),
+        dict(auth, _credit_source='verify' if force else 'panel'),
         force=force, nickname=str(acct.get('nickname') or ''),
     )
     return {

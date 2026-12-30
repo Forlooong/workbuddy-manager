@@ -352,14 +352,8 @@ def _store_bills(snap: dict, uid: str, rows: list[dict]) -> None:
 
 def record_balance(uid: str, nickname: str, credits: int | float | None,
                    expiries: list[dict] | None = None, *, scope: str | None = None,
-<<<<<<< HEAD
-                   owner: str | None = None, credential: bytes = b'') -> int | None:
-||||||| 12e443c6
-                   owner: str | None = None) -> int | None:
-=======
-                   owner: str | None = None, ledger: str | None = None,
+                   owner: str | None = None, ledger: str | None = None, credential: bytes = b'',
                    previous_expiries: list[dict] | None = None) -> int | None:
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
     """记录一次余额；写一条积分获取流水并返回本次入账额度。
 
     收入判据（issue #393）优先用**积分包出现**而不是余额净增：签到发 100、同一天
@@ -419,7 +413,6 @@ def record_balance(uid: str, nickname: str, credits: int | float | None,
         entry['session_scope'] = owner
     if credential:
         entry['credential'] = hashlib.sha256(credential).hexdigest()
-        entry['amount'] = credits
     if packages is not None:
         entry['packages'] = packages
         entry['cycle_expiries'] = True
@@ -931,7 +924,7 @@ def _recent_balance(uid, scope, credential):
     if not isinstance(saved, dict) or saved.get('billing_scope') != scope or (
             saved.get('credential') != hashlib.sha256(credential).hexdigest()):
         return None
-    value = saved.get('amount')
+    value = saved.get('amount', saved.get('credits'))  # Old snapshots kept fractions in amount.
     now = time.time()
     age = now - (_snapshot_time(saved) or 0)
     if type(value) not in (int, float) or not math.isfinite(value) or value < 0 or not 0 <= age < _AUTO_TTL:
@@ -992,7 +985,6 @@ async def _query_credits(
         return changed
     credential = session.encode() if session else _credit_identity(auth)
     request_key = scope, uid, credential
-<<<<<<< HEAD
     source = auth.get('_credit_source', 'balance')
     managed = source != 'balance' or auth.get('_auto_credits')
     if task_gate.paused(directory, uid):
@@ -1005,29 +997,8 @@ async def _query_credits(
     automatic = not force and (auth.get('_auto_credits') or source in ('dashboard', 'panel', 'pool'))
     if not force and (auth.get('_skip_credits') or (automatic and _locally_expired(auth))):
         return False, None, '账号当前不可用，已跳过自动积分查询', False, None, []
-||||||| 12e443c6
-=======
     strict = bool(auth.get('_strict_credits'))
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
     with db._lock:
-<<<<<<< HEAD
-||||||| 12e443c6
-        if not force:
-            hit = cached_credits(uid, scope=scope, credential=credential)
-            if hit is not None:
-                ok, credits, message, expiries = hit
-                return ok, credits, f'{message}（缓存）', True, cache_age(uid, scope=scope), expiries
-            if auth.get('_skip_credits') or (auth.get('_auto_credits') and _locally_expired(auth)):
-                return False, None, '账号当前不可用，已跳过自动积分查询', False, None, []
-=======
-        if not force:
-            hit = None if strict else cached_credits(uid, scope=scope, credential=credential)
-            if hit is not None:
-                ok, credits, message, expiries = hit
-                return ok, credits, f'{message}（缓存）', True, cache_age(uid, scope=scope), expiries
-            if auth.get('_skip_credits') or (auth.get('_auto_credits') and _locally_expired(auth)):
-                return False, None, '账号当前不可用，已跳过自动积分查询', False, None, []
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
         wait = _waits.get(request_key)
         if wait:
             remaining = math.ceil((wait.auto_at if automatic else wait.retry_at) - time.time())
@@ -1035,7 +1006,7 @@ async def _query_credits(
                 if automatic and wait.restricted:
                     return False, None, '查询失败 account_restricted（上次查账受限，请先人工核实）', False, None, []
                 return False, None, f'账单服务暂不可用，请在 {remaining} 秒后再查积分', False, None, []
-        if not force and not _locally_expired(auth):
+        if not force and not strict and not _locally_expired(auth):
             hit = cached_credits(uid, scope=scope, credential=credential)
             if hit is not None and all(x.get('at', 0) > time.time() for x in hit[3]):
                 ok, credits, message, expiries = hit
@@ -1058,16 +1029,10 @@ async def _query_credits(
                 return changed
         # 只在网络请求两端加锁。签到、导入等操作会摘掉原批次，后续请求另起一批。
         timing: dict[str, int] = {}
-<<<<<<< HEAD
-        with billing_observation.capture() as event:
-            ok, credits, message, expiries = await tencent.fetch_credits(dict(auth, _credit_timing=timing))
-||||||| 12e443c6
-        ok, credits, message, expiries = await tencent.fetch_credits(dict(auth, _credit_timing=timing))
-=======
         projection: dict[str, list[dict]] = {}
-        ok, credits, message, expiries = await tencent.fetch_credits(
-            dict(auth, _credit_timing=timing, _credit_projection=projection))
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
+        with billing_observation.capture() as event:
+            ok, credits, message, expiries = await tencent.fetch_credits(
+                dict(auth, _credit_timing=timing, _credit_projection=projection))
         deadline = time.time() + timing.get('retry_after', 0)
         if setting and timing:
             await asyncio.to_thread(_save_wait, setting, deadline)
@@ -1123,19 +1088,9 @@ async def _query_credits(
                         if not 0 <= now - record.at <= TTL_SECONDS:
                             _restrictions.pop(old, None)
                     _restrictions[key] = _Restriction(now, _credit_identity(auth), auth.get('_credit_file') or '', session)
-<<<<<<< HEAD
-                    accountcache.clear()
+                    accountcache.invalidate_billing()
                 if kind in ('session', 'gateway', 'restricted'):
                     note_session_failure(uid, directory, session=session, kind=kind)
-||||||| 12e443c6
-                    accountcache.clear()
-                elif _is_upstream_401(message) and not _locally_expired(auth):
-                    note_session_failure(uid, directory, session=session)
-=======
-                    accountcache.invalidate_billing()
-                elif _is_upstream_401(message) and not _locally_expired(auth):
-                    note_session_failure(uid, directory, session=session)
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
                 invalidate(uid, auth_dir=directory)
             else:
                 if (prior := _waits.get(request_key)) and prior.retry_at > time.time():
@@ -1164,15 +1119,9 @@ async def _query_credits(
                 _cache[uid] = entries
                 if record:
                     try:
-<<<<<<< HEAD
-                        record_balance(uid, nickname, credits, expiries, scope=scope, owner=owner, credential=credential)
-||||||| 12e443c6
-                        record_balance(uid, nickname, credits, expiries, scope=scope, owner=owner)
-=======
-                        record_balance(uid, nickname, credits, expiries, scope=scope, owner=owner,
+                        record_balance(uid, nickname, credits, expiries, scope=scope, owner=owner, credential=credential,
                                        ledger=ledger_scope(auth, directory),
                                        previous_expiries=projection.get('previous'))
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
                     except Exception:  # noqa: BLE001
                         pass
         return ok, credits, message, False, None, expiries

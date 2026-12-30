@@ -128,7 +128,7 @@ def _envelope(resp: httpx.Response) -> tuple[int, Any]:
     return resp.status_code, env
 
 
-def _response_auth_signal(resp: httpx.Response) -> str:
+def _response_auth_signal(resp: httpx.Response, *, require_evidence: bool = False) -> str:
     """认证错误只保留确定的类型，原始认证头和响应正文不进入用户消息。"""
     if resp.status_code not in (200, 400, 401, 403):
         return ''
@@ -139,7 +139,8 @@ def _response_auth_signal(resp: httpx.Response) -> str:
         except (ValueError, TypeError, RecursionError):
             text = ''
     headers = getattr(resp, 'headers', None)
-    return upstreamerrors.auth_signal(resp.status_code, text, headers if isinstance(headers, Mapping) else None)
+    return upstreamerrors.auth_signal(resp.status_code, text, headers if isinstance(headers, Mapping) else None,
+                                      require_evidence=require_evidence)
 
 
 def _hdr(realm: Realm, token: str | None = None,
@@ -1505,16 +1506,8 @@ def _account_error_code(signal: str, status: int) -> int:
 def _credit_failure(resp: httpx.Response, code: int | None, auth: dict, *, enterprise: bool = False) -> str:
     # 只把服务端的等待秒数交回本次查询，不保留原始头、错误正文或凭据。
     timing = auth.get('_credit_timing')
-<<<<<<< HEAD
     if isinstance(timing, dict) or resp.status_code == 429:
-        text = getattr(resp, 'text', '')
-||||||| 12e443c6
-    if isinstance(timing, dict):
-        text = getattr(resp, 'text', '')
-=======
-    if isinstance(timing, dict):
         text = getattr(resp, 'text', '') if code is not None else ''
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
         wait = upstreamerrors.retry_seconds(getattr(resp, 'headers', None),
                                             text if isinstance(text, str) and len(text) <= 1 << 20 else '')
         if wait or resp.status_code == 429 or code in (429, 6020):
@@ -1525,16 +1518,12 @@ def _credit_failure(resp: httpx.Response, code: int | None, auth: dict, *, enter
     prefix = '企业额度查询失败' if enterprise else '查询失败'
     if code is None:
         return f'{prefix}，账单回执无效或已被缓存'
-    signal = _response_auth_signal(resp)
-<<<<<<< HEAD
-    billing_observation.observe(resp, signal)
-    if not signal:
-||||||| 12e443c6
-    if not signal:
-=======
+    signal = _response_auth_signal(resp, require_evidence=True)
     # _credit_envelope 已排除带认证挑战和明确拒绝的 401，具体的撤销、失效或受限仍优先。
-    if not signal or (resp.status_code == 401 and signal == 'auth_rejected' and code in (429, 6020)):
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
+    if resp.status_code == 401 and signal in ('auth_rejected', 'auth_gateway_unavailable') and code in (429, 6020):
+        signal = ''
+    billing_observation.observe(resp, signal, limited=not signal and code in (429, 6020))
+    if not signal:
         return f'{prefix} code={code}'
     # 访问令牌过期时仍可正常续期。政策限制与过期都不应计入连续 401。
     if signal in ('account_restricted', 'token_expired', 'auth_gateway_unavailable'):

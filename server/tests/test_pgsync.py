@@ -239,8 +239,10 @@ class SourceIntrospectionTest(_Case):
             chunks = list(src.rows('settings', ['key'], 2))
         finally:
             src.close()
-        self.assertEqual([len(c) for c in chunks], [2, 2, 1])  # 按批切
-        self.assertIn(chunks[0][0][0], keys)                    # 只取投影的那一列
+        # The private daily-credit seed may be filtered out of any raw batch.
+        self.assertEqual(len(chunks), 3)
+        self.assertTrue(all(0 < len(chunk) <= 2 for chunk in chunks))
+        self.assertCountEqual([row for chunk in chunks for row in chunk], [(k,) for k in keys])
 
     def test_settings_rows_are_allowlisted(self) -> None:
         for key in ('model_map', 'github_token', 'update_proxy',

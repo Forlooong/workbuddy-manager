@@ -54,7 +54,7 @@ class AccountTransportTest(unittest.TestCase):
 
         body = {'model': 'model-a', 'stream': stream, 'messages': [{'role': 'user', 'content': 'test'}],
                 'input': 'test', 'max_tokens': 16}
-        request = SimpleNamespace(headers={})
+        request = SimpleNamespace(headers={}, state=SimpleNamespace())
         with ExitStack() as patches:
             patches.enter_context(mock.patch.object(gateway, '_read_json_body',
                 new=mock.AsyncMock(return_value=(body, None))))

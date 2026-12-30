@@ -1868,16 +1868,8 @@ def _insert_request_log(conn: sqlite3.Connection, fields: dict) -> None:
         'prompt_tokens, completion_tokens, latency_ms, first_token_ms, first_frame_ms, ua, error, '
         'stream, credit, realm, account, cache_hit_tokens, cache_miss_tokens, '
         'cache_write_tokens, effort, channel, cost, account_expected, protocol, task_id, '
-<<<<<<< HEAD
-        'task_status, settled, reservation_id, video_upstream_id, stream_outcome) '
-        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-||||||| 12e443c6
-        'task_status, settled, reservation_id, video_upstream_id) '
-        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-=======
-        'task_status, settled, reservation_id, video_upstream_id, account_upstream_id) '
-        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
+        'task_status, settled, reservation_id, video_upstream_id, account_upstream_id, stream_outcome) '
+        'VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
         (fields.get('ts'), fields.get('key_id'), fields.get('ip'),
          fields.get('model'), fields.get('mapped_model'), fields.get('status'),
          fields.get('prompt_tokens'), fields.get('completion_tokens'),
@@ -1891,13 +1883,7 @@ def _insert_request_log(conn: sqlite3.Connection, fields: dict) -> None:
          fields.get('account_expected'), protocol, _clean(fields.get('task_id'), 256),
          _clean(fields.get('task_status'), 32), int(bool(settled)),
          _clean(fields.get('reservation_id'), 64) or None,
-<<<<<<< HEAD
-         fields.get('video_upstream_id'), fields.get('stream_outcome')),
-||||||| 12e443c6
-         fields.get('video_upstream_id')),
-=======
-         fields.get('video_upstream_id'), fields.get('account_upstream_id')),
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
+         fields.get('video_upstream_id'), fields.get('account_upstream_id'), fields.get('stream_outcome')),
     )
 
 

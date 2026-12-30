@@ -54,10 +54,8 @@ class FormatterSourceTest(unittest.TestCase):
         src = self._fmt()
         seg = src[src.index('function calendarDaysAgo'):]
         seg = seg[:seg.index('\n}')]
-        self.assertIn('Date.UTC', seg, '没有把本地日期归一到日历日再比')
-        self.assertIn('getFullYear', seg)
-        self.assertIn('getMonth', seg)
-        self.assertIn('getDate', seg)
+        for value in ('d', 'now'):
+            self.assertIn('Date.parse(`${beijingDayKey(' + value + ')}T00:00:00Z`)', seg)
         self.assertNotIn('Date.now() -', seg, '用了「距今多少毫秒」，那是 24 小时窗口而非日历日')
 
     def test_today_rows_are_not_prefixed(self) -> None:

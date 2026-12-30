@@ -60,7 +60,7 @@ def package(work):
     for name in ('server/custom/billing_observation.py', 'server/custom/pool_balance.py',
                  'server/custom/shared_pool.py', 'upstream/internal/pool/shared.go',
                  'upstream/internal/auth/auth.go', 'server/custom/task_gate.py', 'server/custom/diagnostics.py',
-                 'server/custom/import_check.py', 'web/out/accounts/index.html',
+                 'server/custom/import_check.py', 'server/custom/video_catalog.py', 'web/out/accounts/index.html',
                  'server/custom/stream_result.py', 'server/custom/credit_hold.py',
                  'upstream/internal/server/coordination.go', 'web/out/logs/index.html',
                  'server/custom/daily_credit.py', 'server/custom/large_payload.py',

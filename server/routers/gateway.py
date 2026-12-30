@@ -227,10 +227,7 @@ def _http_failure(resp, data: object, text: str | None = None) -> _UpstreamFailu
 
 async def _close_upstream(resp, client) -> None:
     with _shielded_cleanup():
-        try:
-            await resp.aclose()
-        finally:
-            await client.aclose()
+        await stream_result.close(resp, client)
 
 
 async def _read_http_failure(resp, client, *, limit: int = 1 << 20) -> _UpstreamFailure:
@@ -244,18 +241,7 @@ async def _read_http_failure(resp, client, *, limit: int = 1 << 20) -> _Upstream
     except Exception:  # noqa: BLE001 - 已收到状态行，读失败也要保留原始 HTTP 状态
         pass
     finally:
-<<<<<<< HEAD
-        with _shielded_cleanup():
-            await stream_result.close(resp, client)
-||||||| 12e443c6
-        with _shielded_cleanup():
-            try:
-                await resp.aclose()
-            finally:
-                await client.aclose()
-=======
         await _close_upstream(resp, client)
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
     text = raw.decode('utf-8', errors='replace')
     try:
         data = json.loads(text)
@@ -1293,14 +1279,8 @@ def _stream_log_result(status: int, error: str | None, event: dict | None,
     return result, json.dumps(detail, ensure_ascii=False, separators=(',', ':'))
 
 
-<<<<<<< HEAD
-def _scan_sse(pending: str, usage: dict, errors: list[dict] | None = None, observed=None) -> tuple[str, bool]:
-||||||| 12e443c6
-def _scan_sse(pending: str, usage: dict, errors: list[dict] | None = None) -> tuple[str, bool]:
-=======
 def _scan_sse(pending: str, usage: dict, errors: list[dict] | None = None,
-              headers=None, events: streamdecode.SSEEvents | None = None) -> tuple[str, bool]:
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
+              headers=None, events: streamdecode.SSEEvents | None = None, observed=None) -> tuple[str, bool]:
     """扫描 SSE 文本片段：提取 usage，并判断是否已出现首个正文。
 
     返回 (未处理完的残留缓冲, 本次是否见到正文 delta)。
@@ -1315,36 +1295,10 @@ def _scan_sse(pending: str, usage: dict, errors: list[dict] | None = None,
         offset = end + 1
         if not parsed:
             continue
-<<<<<<< HEAD
-        payload = line[5:].strip()
-        if not payload or payload == '[DONE]':
-            if observed and payload == '[DONE]':
-                observed.done = True
-            continue
-        try:
-            obj = json.loads(payload)
-        except Exception:
-            continue
-        if not isinstance(obj, dict):
-            continue
+        obj, _ = parsed
         if observed:
             observed.frame(obj)
-        if errors is not None and not errors and (err := _stream_event_error(obj)):
-||||||| 12e443c6
-        payload = line[5:].strip()
-        if not payload or payload == '[DONE]':
-            continue
-        try:
-            obj = json.loads(payload)
-        except Exception:
-            continue
-        if not isinstance(obj, dict):
-            continue
-        if errors is not None and not errors and (err := _stream_event_error(obj)):
-=======
-        obj, _ = parsed
         if errors is not None and not errors and (err := _stream_event_error(obj, headers)):
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
             errors.append(err)
         if isinstance(obj.get('usage'), dict):
             usage.update(obj['usage'])
@@ -2121,13 +2075,7 @@ async def _chat(request: Request, upstream_path: str):
                                   % idle_limit)
                     break
                 pending += piece
-<<<<<<< HEAD
-                pending, saw_content = _scan_sse(pending, usage, stream_errors, observed)
-||||||| 12e443c6
-                pending, saw_content = _scan_sse(pending, usage, stream_errors)
-=======
-                pending, saw_content = _scan_sse(pending, usage, stream_errors, resp.headers, events)
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
+                pending, saw_content = _scan_sse(pending, usage, stream_errors, resp.headers, events, observed)
                 if len(pending) > 8 * 1024 * 1024:
                     observed.failure = 'interrupted'
                     error_text = '上游响应异常：数据流缺少分隔'
@@ -2136,17 +2084,9 @@ async def _chat(request: Request, upstream_path: str):
                     first_token_ms = int((time.time() - started) * 1000)
                 yield chunk
             else:
-<<<<<<< HEAD
-                _scan_sse(pending + decoder.decode(b'', final=True) + '\n', usage, stream_errors, observed)
+                _scan_sse(pending + decoder.decode(b'', final=True) + '\n', usage, stream_errors, resp.headers, events, observed)
         except (httpx.HTTPError, OSError) as exc:
             observed.failure = stream_result.exception_result(exc)
-||||||| 12e443c6
-                _scan_sse(pending + decoder.decode(b'', final=True) + '\n', usage, stream_errors)
-        except (httpx.HTTPError, OSError):
-=======
-                _scan_sse(pending + decoder.decode(b'', final=True) + '\n', usage, stream_errors, resp.headers, events)
-        except (httpx.HTTPError, OSError):
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
             error_text = '上游响应读取失败'
             raise
         except Exception as exc:
@@ -2161,7 +2101,8 @@ async def _chat(request: Request, upstream_path: str):
             raise
         finally:
             with _shielded_cleanup():
-                await stream_result.close(resp, client)
+                await _close_upstream(resp, client)
+                observed.done |= events.done
                 latency = int((time.time() - started) * 1000)
                 log_status, error_text = _stream_log_result(
                     status_code, error_text, stream_errors[0] if stream_errors else None,

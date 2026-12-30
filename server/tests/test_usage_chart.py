@@ -82,8 +82,11 @@ class UsageChartInvariantTest(unittest.TestCase):
     def test_lib_stays_runnable_without_node_modules(self) -> None:
         code = self.LIB.read_text(encoding='utf-8')
         import re
-        bad = [m.group(0) for m in re.finditer(r'^import\s+(?!type\b)[^;]+;', code, re.M)]
-        self.assertEqual(bad, [], f'usage-chart.ts 引入了运行时 import（Node 测试会挂）：{bad}')
+        calendar = _ROOT / 'web' / 'custom' / 'time' / 'calendar.js'
+        imports = r'^import\s+(?!type\b)[^;]+;'
+        self.assertEqual(re.findall(imports, code, re.M),
+                         ["import {beijingDayKey} from '../custom/time/calendar.js';"])
+        self.assertNotRegex(calendar.read_text(encoding='utf-8'), re.compile(imports, re.M))
 
 
 if __name__ == '__main__':

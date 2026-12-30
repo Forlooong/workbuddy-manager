@@ -224,19 +224,15 @@ def _sync_pauses(scope: str, status: dict, group=None) -> set[str]:
                  if group and shared_pool.managed(group) else None)
         for account in status.get('accounts') or []:
             uid = str(account.get('uid') or '')
-<<<<<<< HEAD
             if local is not None and uid not in local:
                 continue
             if task_gate.full_pause(account):
                 protected.add(uid)
                 continue
-||||||| 12e443c6
-=======
             # 残缺响应可能重复同一个 UID。后续缺失保护字段的行不能撤销本批刚确认的暂停。
             active = is_risk_pause(account)
             if status.get('status_error') == 'incomplete' and uid in protected and not active:
                 continue
->>>>>>> 74e03a268bd4f67e56f87656d00e24fb0cf998a0
             observe_pause(scope, account)
             if active:
                 protected.add(uid)

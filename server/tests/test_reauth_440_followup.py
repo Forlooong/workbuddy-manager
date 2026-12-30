@@ -114,6 +114,18 @@ class BillingReauthTest(unittest.IsolatedAsyncioTestCase):
                     self.assertFalse((await self.query('conflict'))[0])
                 self.assertFalse(credits._session_dead_raw())
 
+    async def test_bare_401_is_only_a_temporary_hold(self):
+        for i, text in enumerate(('', 'unauthorized', '{}', '<html>APISIX</html>')):
+            uid = f'uncertain-{i}'
+            self.response = lambda: httpx.Response(401, text=text)
+            for _ in range(2):
+                self.assertFalse((await self.query(uid))[0])
+                self.now += 60
+            self.assertNotIn(uid, credits.session_dead_uids())
+            self.assertEqual(credits.hold_kinds().get(uid), 'gateway')
+            self.now += 181
+            self.assertNotIn(uid, credits.hold_kinds())
+
     async def test_explicit_rejection_is_not_downgraded_to_throttle(self):
         for i, (signal, body) in enumerate((
             ('token_revoked', {'code': 429, 'externalRevocation': True}),
@@ -135,6 +147,7 @@ class BillingReauthTest(unittest.IsolatedAsyncioTestCase):
                 for _ in range(2):
                     self.assertIn(signal, (await self.query(uid))[2])
                     self.now += 61
+                self.assertNotEqual(credits.hold_kinds().get(uid), 'gateway')
                 self.assertEqual(uid in credits.session_dead_uids(), signal != 'account_restricted')
 
     async def test_auth_challenge_and_billing_wait_are_both_preserved(self):

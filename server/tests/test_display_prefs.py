@@ -59,7 +59,7 @@ class DisplayPrefsTest(unittest.TestCase):
         self.assertIn('all passed', out, f'脚本没有跑到通过：\n{out}')
 
     def test_script_covers_timezone_trap(self) -> None:
-        """实现必须用**本地日历日**，而不是 UTC 日切。
+        """归并按北京时间划分日历日，与设备时区无关。
 
         这条不变式在 UTC 机器上不会失败（两种写法结果相同），只在非 UTC 环境
         才暴露，所以用源码级断言钉住它——不能被「顺手简化」成 `at / 86400`。
@@ -70,8 +70,7 @@ class DisplayPrefsTest(unittest.TestCase):
         src = (_ROOT / 'web' / 'lib' / 'display-prefs.ts').read_text(encoding='utf-8')
         code = re.sub(r'/\*.*?\*/', '', src, flags=re.S)   # 块注释
         code = re.sub(r'//[^\n]*', '', code)               # 行注释
-        self.assertIn('getFullYear()', code,
-                      '按天归并必须用本地日历日（getFullYear/getMonth/getDate）')
+        self.assertIn('beijingDayKey(d)', code)
         self.assertNotIn('86400', code,
                          '不能用 UTC 日切：东八区会把当天 08:00 前的到期算进前一天')
 

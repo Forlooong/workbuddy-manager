@@ -11,6 +11,7 @@ import * as expiry from '../../../lib/dashboard-credits.ts';
 import * as display from '../../../lib/display-prefs.ts';
 import * as desktop from '../../../lib/desktop-switch.ts';
 import * as flow from '../../../lib/credits-flow-chart.ts';
+import * as beijing from '../../../lib/beijing-time.ts';
 
 // 挂载两张真实页面。保留状态合并、独立的刷新请求、分组汇总和单账号状态组件。
 function compile(path) {
@@ -81,6 +82,7 @@ async function mount(t, page, services) {
     react: React, 'react/jsx-runtime': runtime, 'next/link': {default: box}, 'lucide-react': blank,
     '@/lib/i18n/provider': {useI18n: () => ({locale: 'en', t: tr, tp: tr}), useT: () => tr},
     '@/lib/i18n': {t: tr, intlLocale: () => 'en'},
+    '@/lib/beijing-time': beijing,
     '@/lib/use-heartbeat': {useHeartbeat: fn => { heartbeat = fn; }},
     '@/lib/auth-context': {useAuth: () => ({isAdmin: services.isAdmin ?? true})},
     '@/lib/realm-context': {useRealm: () => ({realm: services.realm ?? 'cn', label: 'CN'})},
@@ -880,7 +882,7 @@ test('the dashboard rejects a different revision’s credit balance and restrict
 test('balance labels preserve tiny positive credits, localization and eight-place ledger precision', () => {
   const fmt = {};
   let locale = 'en';
-  sources['@/lib/format'](() => ({intlLocale: () => locale}), fmt);
+  sources['@/lib/format'](id => id === '@/lib/beijing-time' ? beijing : {intlLocale: () => locale}, fmt);
   for (const [amount, expected] of [
     [null, '—'], [undefined, '—'], [NaN, '—'], [Infinity, '—'], [0, '0'], [0.00000001, '<0.01'],
     [0.00999999, '<0.01'], [0.01, '0.01'], [0.1 + 0.2, '0.3'], [0.29 + 0.035, '0.33'],
@@ -895,7 +897,7 @@ test('balance labels preserve tiny positive credits, localization and eight-plac
 
 for (const page of ['accounts', 'dashboard']) {
   test(`${page} rounds only after grouping, preserves the exact expiry and excludes undated balances`, async t => {
-    const at = (day, hour) => new Date(2026, 11, day, hour).getTime() / 1000;
+    const at = (day, hour) => Date.UTC(2026, 11, day, hour - 8) / 1000;
     t.mock.method(Date, 'now', () => at(29, 8) * 1000);
     const response = credit(1098.12745679);
     const batches = [
@@ -938,7 +940,7 @@ for (const page of ['accounts', 'dashboard']) {
 
 for (const dailyGroup of [false, true]) {
   test(`dashboard advances without polling or replacing the balance (daily grouping ${dailyGroup})`, async t => {
-    const start = new Date(2026, 11, 28, 12).getTime();
+    const start = Date.parse('2026-12-28T12:00:00+08:00');
     t.mock.timers.enable({apis: ['Date', 'setTimeout'], now: start});
     const response = credit(650);
     response.meta[account.uid].expiries = [
@@ -975,7 +977,7 @@ for (const dailyGroup of [false, true]) {
 
 for (const realm of ['cn', 'global']) {
   test(`${realm} daily expiry keeps both years and offers a full per-batch breakdown`, async t => {
-    const at = (day, hour) => new Date(2026, 11, day, hour).getTime() / 1000;
+    const at = (day, hour) => Date.UTC(2026, 11, day, hour - 8) / 1000;
     const now = t.mock.method(Date, 'now', () => at(29, 7) * 1000);
     const response = credit(600);
     response.meta[account.uid].expiries = [
@@ -1016,7 +1018,7 @@ for (const realm of ['cn', 'global']) {
 }
 
 test('account countdown and tooltip drop expired batches when the tab becomes visible', async t => {
-  const start = new Date(2026, 11, 28, 12).getTime();
+  const start = Date.parse('2026-12-28T12:00:00+08:00');
   const now = t.mock.method(Date, 'now', () => start);
   const response = credit(225);
   response.meta[account.uid].expiries = [
