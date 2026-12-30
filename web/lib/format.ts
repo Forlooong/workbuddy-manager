@@ -77,11 +77,10 @@ export function fmtDateTimeMarked(ts: number | null | undefined): string {
   return full;
 }
 
-/** 目标时间距「今天」的本地日历天数（今天=0，昨天=1，未来=负数）。 */
+/** 目标时间距「今天」的北京时间日历天数（今天=0，昨天=1，未来=负数）。 */
 function calendarDaysAgo(d: Date): number {
   const now = new Date();
-  // 用 Date.UTC 把两个本地日期归一到 UTC 零点再相减：这样得到的是**日历天**之差，
-  // 不受夏令时（某些时区一天是 23/25 小时）与具体时刻影响。
+  // 先取北京时间日期，再用同一零点相减，避免受客户端时区和具体时刻影响。
   const a = Date.parse(`${beijingDayKey(d)}T00:00:00Z`);
   const b = Date.parse(`${beijingDayKey(now)}T00:00:00Z`);
   return Math.round((b - a) / 86400000);

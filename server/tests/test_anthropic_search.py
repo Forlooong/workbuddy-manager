@@ -294,7 +294,7 @@ class SearchTest(unittest.IsolatedAsyncioTestCase):
             log.assert_called_once()
             self.assertEqual(log.call_args.kwargs['realm'], 'global')
             self.assertEqual(log.call_args.kwargs['model'], '')
-            touch.assert_called_once_with(self.key, '127.0.0.1', 0, None)
+            touch.assert_called_once_with(self.key, '127.0.0.1', 0, None, ts=log.call_args.kwargs['ts'])
         self.assertEqual(response.status_code, 200)
         self.assertNotIn('x-wb-group-account', response.headers)
         self.assertEqual(self.client.post.await_args.args[0], _BASE + '/v1/tools/search/global')

@@ -19,6 +19,11 @@ def require(ok, message):
 
 
 def git(*args):
+    # Only origin writes need authentication. Let gh use the job token for
+    # this process, without persisting it in the checkout or passing it on argv.
+    if args[:2] == ('push', 'origin'):
+        args = ('-c', 'credential.helper=', '-c',
+                'credential.https://github.com.helper=!gh auth git-credential', *args)
     return subprocess.check_output(['git', *args], text=True).strip()
 
 

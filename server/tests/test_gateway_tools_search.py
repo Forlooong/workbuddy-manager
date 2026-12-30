@@ -23,6 +23,7 @@ from unittest import mock
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2]))
 
 from fastapi.responses import JSONResponse  # noqa: E402
+from starlette.datastructures import State
 
 from server.routers import gateway  # noqa: E402
 
@@ -50,6 +51,7 @@ def _request(body: bytes | None, key: str | None = 'wbk_test',
                     yield chunk
 
     req = _Req()
+    req.state = State()
     req._receive = receive
     return req
 
