@@ -31,7 +31,8 @@ REQUIRED = {
                  'TestTask429State', 'TestTask429Concurrent', 'TestTaskLeaseExpiry'),
     'scheduler': ('TestTask429StopsChain', 'TestTask429BalanceOnly', 'TestTaskCheckinOnce',
                   'TestTaskTravelOff', 'TestTask429PreRefresh', 'TestTask429Batch',
-                  'TestTaskPauseAtDispatch', 'TestActivityOffNoRewards'),
+                  'TestTaskPauseAtDispatch', 'TestActivityOffNoRewards',
+                  'TestTaskReceiptScope', 'TestSharedTaskFile'),
 }
 
 

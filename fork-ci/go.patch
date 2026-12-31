@@ -1,17 +1,18 @@
 diff --git a/cmd/server/main.go b/cmd/server/main.go
-index c508f60..6d176a2 100644
+index 702e9a6..132a35f 100644
 --- a/cmd/server/main.go
 +++ b/cmd/server/main.go
-@@ -62,7 +62,7 @@ func main() {
+@@ -62,7 +62,8 @@ func main() {
  	// redisstore：未配置/连接失败 → Noop（纯内存模式，一切功能照常）。
  	store := redisstore.New(cfg.Upstash.URL, cfg.Upstash.Token)
  
 -	p, stopWatch, err := pool.NewWatched(cfg.StateFile, cfg.AuthDir, store)
-+	p, stopWatch, err := pool.NewWatched(cfg.StateFile, cfg.AuthDir, store, os.Getenv("WB_SHARED_AUTH_DIR"))
++	sharedAuthDir := os.Getenv("WB_SHARED_AUTH_DIR")
++	p, stopWatch, err := pool.NewWatched(cfg.StateFile, cfg.AuthDir, store, sharedAuthDir)
  	if err != nil {
  		log.Fatalf("load auths: %v", err)
  	}
-@@ -144,6 +144,7 @@ func main() {
+@@ -144,6 +145,7 @@ func main() {
  	}
  
  	up := upstream.New()
@@ -19,7 +20,15 @@ index c508f60..6d176a2 100644
  	up.RefreshPaused = p.RiskPaused
  	up.OnRefreshRateLimit = p.PauseRefreshRateLimitedFor
  	up.OnRefreshSuccess = p.NoteRefreshSuccessFor
-@@ -268,10 +269,14 @@ func main() {
+@@ -213,6 +215,7 @@ func main() {
+ 	}
+ 	sch := scheduler.New(scheduler.Config{
+ 		AuthDir:                cfg.AuthDir,
++		SharedAuthDir:          sharedAuthDir,
+ 		StateFile:              cfg.StateFile,
+ 		AccountDelayMinSeconds: cfg.Schedule.AccountDelayMinSeconds,
+ 		AccountDelayMaxSeconds: cfg.Schedule.AccountDelayMaxSeconds,
+@@ -270,10 +273,14 @@ func main() {
  	}
  
  	h := server.NewHandler(server.Config{
@@ -146,10 +155,10 @@ index 0000000..4fb19d0
 +	}
 +}
 diff --git a/internal/pool/entry.go b/internal/pool/entry.go
-index 1860d44..bd76920 100644
+index ca2adc7..1503fea 100644
 --- a/internal/pool/entry.go
 +++ b/internal/pool/entry.go
-@@ -230,7 +230,7 @@ func (e *entry) modelCostOf(model string, now time.Time) (modelCostEntry, bool)
+@@ -238,7 +238,7 @@ func (e *entry) modelCostOf(model string, now time.Time) (modelCostEntry, bool)
  // 连败降权与冷却/熔断同入本判定（取更长者不叠加：三个截止是并列的或门，
  // 只要任一未到期即不可选，天然「并存取更远者」——不需要显式比较长短）。
  func (e *entry) healthy(now time.Time) bool {
@@ -158,7 +167,7 @@ index 1860d44..bd76920 100644
  		return false
  	}
  	if now.Before(e.accountUntil()) {
-@@ -248,7 +248,8 @@ func (e *entry) healthy(now time.Time) bool {
+@@ -256,7 +256,8 @@ func (e *entry) healthy(now time.Time) bool {
  // dispatchAllowed 是普通模式兜底和发送前复核共用的最低条件。
  // 本地退避可以保留原有处理，但明确的服务端等待、余额锁和停用不可忽略。
  func (e *entry) dispatchAllowed(now time.Time, model string) bool {
@@ -168,7 +177,7 @@ index 1860d44..bd76920 100644
  		!e.creditCooling(now) && e.rateLimit.active(now) == nil && !e.modelCooled(now, model)
  }
  
-@@ -583,9 +584,10 @@ func (mc modelCooldown) effectiveUntil(now time.Time) time.Time {
+@@ -595,9 +596,10 @@ func (mc modelCooldown) effectiveUntil(now time.Time) time.Time {
  
  // stateFile 持久化格式。
  type stateFile struct {
@@ -475,7 +484,7 @@ index 0000000..51810ca
 +	}
 +}
 diff --git a/internal/pool/persist.go b/internal/pool/persist.go
-index ff0cffa..966cfc1 100644
+index 3298e71..2d0de38 100644
 --- a/internal/pool/persist.go
 +++ b/internal/pool/persist.go
 @@ -144,6 +144,7 @@ func (p *Pool) load() {
@@ -486,7 +495,7 @@ index ff0cffa..966cfc1 100644
  }
  
  // applyAccountsLocked 用持久化账号状态覆盖/插入 byUID（placeholder 凭证，Add 时换全）。
-@@ -277,6 +278,7 @@ func (p *Pool) applySnapshotLocked(s snapshot) {
+@@ -290,6 +291,7 @@ func (p *Pool) applySnapshotLocked(s snapshot) {
  	p.primary = s.Primary
  	p.active = s.Active
  	p.alignActiveLocked()
@@ -494,7 +503,7 @@ index ff0cffa..966cfc1 100644
  }
  
  // ensureInitialStateLocked 为首次有账号的池发布真实的本地快照（#598）。
-@@ -436,6 +438,9 @@ func cooledReasonLocked(e *entry, now time.Time) (coolKind CoolKind, reason stri
+@@ -449,6 +451,9 @@ func cooledReasonLocked(e *entry, now time.Time) (coolKind CoolKind, reason stri
  func (p *Pool) stateOverviewLocked() stateFile {
  	now := time.Now()
  	sf := stateFile{Accounts: map[string]stateAccount{}}
@@ -505,18 +514,18 @@ index ff0cffa..966cfc1 100644
  		if len(p.active[realm]) > 0 {
  			if sf.Active == nil {
 diff --git a/internal/pool/pool.go b/internal/pool/pool.go
-index 5b63a82..b8f1470 100644
+index ace6ca3..8523bee 100644
 --- a/internal/pool/pool.go
 +++ b/internal/pool/pool.go
-@@ -14,6 +14,7 @@ import (
- )
- 
+@@ -16,6 +16,7 @@ import (
  type Pool struct {
-+	gateway gatewayGuard
+ 	// 仅 NewWatched 设置，由创建时的监听器在首次同步账号目录后关闭。
+ 	authReady <-chan struct{}
++	gateway   gatewayGuard
  	// snapshotMu 仅串行化监听扫描和重登时的凭据复核，不阻塞普通选号。
  	snapshotMu sync.Mutex
  	// quarantined 保存损坏和改名停用文件的状态，不提供给请求或任务。
-@@ -295,7 +296,7 @@ func (p *Pool) acquire(uid string, selected *auth.Auth) *entry {
+@@ -300,7 +301,7 @@ func (p *Pool) acquire(uid string, selected *auth.Auth) *entry {
  	p.mu.RLock()
  	defer p.mu.RUnlock()
  	e := p.selectedLocked(uid, selected)
@@ -525,7 +534,7 @@ index 5b63a82..b8f1470 100644
  		return nil
  	}
  	if p.fixedAccountsLocked() && (!p.boundLocked(e) || !e.healthy(time.Now())) {
-@@ -516,7 +517,7 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
+@@ -526,7 +527,7 @@ func (p *Pool) upsertLocked(a *auth.Auth) {
  	if e.a != nil {
  		// 另一个进程已换发，同进程可能先在原对象上采纳了新令牌。
  		p.observeRefreshLocked(e, e.observeSession(e.a), now)
@@ -921,10 +930,10 @@ index 0000000..c8d4d32
 +	stop()
 +}
 diff --git a/internal/pool/state.go b/internal/pool/state.go
-index dc925d1..4886abd 100644
+index 05065c0..526f07d 100644
 --- a/internal/pool/state.go
 +++ b/internal/pool/state.go
-@@ -156,6 +156,9 @@ func (p *Pool) SetManualDisabled(uid string, disabled bool, reason string) (foun
+@@ -157,6 +157,9 @@ func (p *Pool) SetManualDisabled(uid string, disabled bool, reason string) (foun
  	if !ok {
  		return false, false
  	}
@@ -934,7 +943,7 @@ index dc925d1..4886abd 100644
  	if e.manualDisabled == disabled && (!disabled || e.manualReason == reason) {
  		return true, false
  	}
-@@ -196,7 +199,7 @@ func (p *Pool) TaskCurrent(a *auth.Auth) bool {
+@@ -197,7 +200,7 @@ func (p *Pool) TaskCurrent(a *auth.Auth) bool {
  	p.mu.RLock()
  	defer p.mu.RUnlock()
  	e := p.selectedLocked(a.UID, a)
@@ -942,8 +951,17 @@ index dc925d1..4886abd 100644
 +	return e != nil && a.RealmAllowed() && !e.disabled && !e.tasksPaused(time.Now())
  }
  
- // BalanceQuery 绑定查询发出时的账号对象、登录、计费归属和余额版本。
-@@ -219,7 +222,7 @@ func (p *Pool) BeginBalanceFor(a *auth.Auth) (BalanceQuery, bool) {
+ // NoteCheckinFor 只记录明确的签到确认，不修改余额、冷却或认证失败计数。
+@@ -210,7 +213,7 @@ func (p *Pool) NoteCheckinFor(a *auth.Auth, current func() bool, scope ReplyScop
+ 	defer p.mu.Unlock()
+ 	now := time.Now()
+ 	e := p.selectedLocked(a.UID, a, current)
+-	if e == nil || e.disabled || e.refreshRiskActive(now) || a.SkipTasks || !a.RealmAllowed() ||
++	if e == nil || e.disabled || e.tasksPaused(now) || a.SkipTasks || !a.RealmAllowed() ||
+ 		!scope.Matches(a) || e.billingID != scope.billingID() {
+ 		return false
+ 	}
+@@ -251,7 +254,7 @@ func (p *Pool) BeginBalanceFor(a *auth.Auth) (BalanceQuery, bool) {
  	p.mu.RLock()
  	defer p.mu.RUnlock()
  	e := p.selectedLocked(a.UID, a)
@@ -952,7 +970,7 @@ index dc925d1..4886abd 100644
  		return BalanceQuery{}, false
  	}
  	return BalanceQuery{entry: e, account: a, scope: ScopeOf(a), version: e.balanceVersion,
-@@ -233,7 +236,7 @@ func (p *Pool) balanceTargetLocked(a *auth.Auth, current func() bool, query Bala
+@@ -265,7 +268,7 @@ func (p *Pool) balanceTargetLocked(a *auth.Auth, current func() bool, query Bala
  	}
  	e := p.selectedLocked(a.UID, a, current, query.session)
  	if e == nil || e != query.entry || e.balanceVersion != query.version || !query.scope.Matches(a) || !a.RealmAllowed() ||
@@ -961,7 +979,7 @@ index dc925d1..4886abd 100644
  		return nil
  	}
  	return e
-@@ -603,7 +606,7 @@ func (p *Pool) countsDetailedForRealm(realm string) (total, healthy, cooling, di
+@@ -641,7 +644,7 @@ func (p *Pool) countsDetailedForRealm(realm string) (total, healthy, cooling, di
  		total++
  		switch {
  		// 按原生版本分组。版本开关只影响当前可调度性，不改变或持久化账号停用状态。
@@ -970,7 +988,7 @@ index dc925d1..4886abd 100644
  			disabled++
  		case !e.healthy(now):
  			cooling++
-@@ -758,7 +761,7 @@ func (p *Pool) statusOf(uid string, e *entry, now time.Time) Status {
+@@ -796,7 +799,7 @@ func (p *Pool) statusOf(uid string, e *entry, now time.Time) Status {
  		// 应看到它处于非健康态（CoolRemaining 取三截止最远者，与 healthy 或门同口径）。
  		Cooling:          now.Before(until) || e.refreshRiskActive(now),
  		Reason:           reason,
@@ -979,7 +997,7 @@ index dc925d1..4886abd 100644
  		AuthFailures:     failures,
  		ManualDisabled:   e.manualDisabled,
  		SuccessCount:     e.successCount,
-@@ -776,6 +779,9 @@ func (p *Pool) statusOf(uid string, e *entry, now time.Time) Status {
+@@ -817,6 +820,9 @@ func (p *Pool) statusOf(uid string, e *entry, now time.Time) Status {
  	if st.Disabled {
  		// 禁用账号透出禁用原因（运维看不到为什么死）。
  		st.DisabledReason = e.reason
@@ -990,7 +1008,7 @@ index dc925d1..4886abd 100644
  	if st.ManualDisabled {
  		// 手动停用原因。与 DisabledReason 分开两个字段：叠加态下运维要能同时看到
 diff --git a/internal/pool/watch.go b/internal/pool/watch.go
-index 3b8f6c3..78d1ca0 100644
+index b928682..2dd7544 100644
 --- a/internal/pool/watch.go
 +++ b/internal/pool/watch.go
 @@ -18,12 +18,22 @@ import (
@@ -1006,7 +1024,7 @@ index 3b8f6c3..78d1ca0 100644
 -func newWatched(stateFp, dir string, store StoreSnapshotter, interval time.Duration) (*Pool, func(), error) {
 -	if dir != "" {
 +func newWatched(stateFp, dir string, store StoreSnapshotter, interval time.Duration, extra ...string) (*Pool, func(), error) {
-+	state := authWatch{restore: stateFp != ""}
++	state := authWatch{restore: stateFp != "", deferBalances: true}
 +	if len(extra) > 0 && extra[0] != "" {
 +		dirs, err := newSharedSources(dir, extra[0])
 +		if err != nil {
@@ -1024,19 +1042,19 @@ index 3b8f6c3..78d1ca0 100644
  	if stateFp != "" {
  		p.startFlusher()
  	}
--	state := authWatch{restore: stateFp != ""}
- 	return p, state.start(p, dir, interval), nil
- }
- 
-@@ -80,6 +89,7 @@ func (state *authWatch) start(p *Pool, dir string, watchInterval time.Duration)
- }
+-	state := authWatch{restore: stateFp != "", deferBalances: true}
+ 	if dir != "" {
+ 		state.initial = make(chan struct{})
+ 		p.authReady = state.initial
+@@ -90,6 +99,7 @@ func (state *authWatch) start(p *Pool, dir string, watchInterval time.Duration)
  
  type authWatch struct {
+ 	initial       chan struct{}
 +	shared        *sharedSources
  	last          string
  	ready, failed bool
  	restore       bool
-@@ -90,13 +100,19 @@ func (s *authWatch) poll(p *Pool, dir string) {
+@@ -102,13 +112,19 @@ func (s *authWatch) poll(p *Pool, dir string) {
  	var fp string
  	ok := true
  	if s.ready || s.restore {
@@ -1059,7 +1077,7 @@ index 3b8f6c3..78d1ca0 100644
  		}
  	}
  	if !ok {
-@@ -114,13 +130,13 @@ func (s *authWatch) poll(p *Pool, dir string) {
+@@ -132,13 +148,13 @@ func (s *authWatch) poll(p *Pool, dir string) {
  
  // 在独立的临时池中恢复状态，避免把只有 UID 的占位条目交给选号或定时任务。
  // 目录重新核对成功才整体移交。读取磁盘和 Redis 时不持有服务池的锁。
@@ -1075,7 +1093,7 @@ index 3b8f6c3..78d1ca0 100644
  	if !ok {
  		return "", false
  	}
-@@ -130,6 +146,7 @@ func (p *Pool) restoreAuthDir(dir string) (string, bool) {
+@@ -148,6 +164,7 @@ func (p *Pool) restoreAuthDir(dir string) (string, bool) {
  	p.primary = pending.primary
  	p.active = pending.active
  	p.alignActiveLocked()
@@ -1083,7 +1101,7 @@ index 3b8f6c3..78d1ca0 100644
  	p.persistFails = pending.persistFails
  	if pending.dirty.Load() {
  		p.dirty.Store(true)
-@@ -140,9 +157,17 @@ func (p *Pool) restoreAuthDir(dir string) (string, bool) {
+@@ -158,9 +175,17 @@ func (p *Pool) restoreAuthDir(dir string) (string, bool) {
  
  // reloadAuthDir 只提交完整读取、核对过的快照。读取期间可能发生停用、
  // 凭证更新或首次补写 realm。变化时重读一次，持续变化则留待下一轮。
@@ -1159,44 +1177,67 @@ index 0000000..7a4c3f1
 +		t.Fatal("disabled activity or reward contacted upstream")
 +	}
 +}
+diff --git a/internal/scheduler/progress.go b/internal/scheduler/progress.go
+index f031bcd..bfebd04 100644
+--- a/internal/scheduler/progress.go
++++ b/internal/scheduler/progress.go
+@@ -324,9 +324,9 @@ func (s *Scheduler) taskFileCurrent(a *auth.Auth) bool {
+ 	if s.cfg.AuthDir == "" {
+ 		return true
+ 	}
+-	path, err := filepath.Abs(filepath.Join(s.cfg.AuthDir, filepath.Base(a.FilePath)))
++	primary, err := filepath.Abs(s.cfg.AuthDir)
+ 	stored, pathErr := filepath.Abs(a.FilePath)
+-	if err != nil || pathErr != nil || stored != path {
++	if err != nil || pathErr != nil || (filepath.Dir(stored) != primary && filepath.Dir(stored) != s.cfg.SharedAuthDir) {
+ 		return false
+ 	}
+ 	disk, err := a.ReadStoredSession()
 diff --git a/internal/scheduler/scheduler.go b/internal/scheduler/scheduler.go
-index 645efd9..3e097ae 100644
+index 11cb29e..4d5a3ef 100644
 --- a/internal/scheduler/scheduler.go
 +++ b/internal/scheduler/scheduler.go
-@@ -558,7 +558,8 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
- 			out = append(out, oc)
+@@ -25,6 +25,7 @@ import (
+ // 与引入开关前的行为逐字一致（老调用方/老测试无需改动）。
+ type Config struct {
+ 	AuthDir                string // 脚本子进程与网关使用同一账号目录。
++	SharedAuthDir          string // Optional second directory validated by pool.NewWatched.
+ 	StateFile              string // 账号池状态文件。排程进度使用独立的 .schedule.json 文件。
+ 	AccountDelayMinSeconds int    // scheduled accounts only; zero range keeps existing pacing
+ 	AccountDelayMaxSeconds int
+@@ -564,7 +565,8 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 			record(oc)
  			continue
  		}
 -		if st.Disabled || s.cfg.Pool.RiskPaused(st.UID) {
 +		guard := s.cfg.Upstream.Tasks
 +		if st.Disabled || s.cfg.Pool.RiskPaused(st.UID) || guard.Paused(st.UID) {
  			oc.Status, oc.Detail = CheckinSkipped, "disabled"
- 			skipN++
- 			out = append(out, oc)
-@@ -583,6 +584,13 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 			record(oc)
+ 			continue
+@@ -590,6 +592,12 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
  		// 签到对 CN 与 global 都执行：2026-12-16 官方 WorkBuddy AI 5.12.5 国际版抓包确认
  		// POST /v2/billing/meter/daily-checkin 返回 200 code=0（+25 积分）。旅行/开学季/夜猫
  		// 仍由各自循环按 realm 过滤，不在此处放行。
 +		done, pending := guard.CheckedIn(st.UID)
 +		if done && !pending && !st.Cooling && st.Credits > 0 {
 +			oc.Status = CheckinAlready
-+			alreadyN++
-+			out = append(out, oc)
++			record(oc)
 +			continue
 +		}
- 		if !pace() {
+ 		if !s.waitAccount(ctx, &first, checkinAccountDelay) {
  			return out, ctx.Err()
  		}
-@@ -590,7 +598,7 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+@@ -597,7 +605,7 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
  			return out, ctx.Err()
  		}
  		// 排队期间可能重登、删除或出现安全暂停。旧快照不能再发起请求。
--		if !s.cfg.Pool.TaskCurrent(a) {
-+		if !s.cfg.Pool.TaskCurrent(a) || guard.Paused(st.UID) {
+-		if !s.cfg.Pool.TaskCurrent(a) || !s.startAccount(ctx, a) {
++		if !s.cfg.Pool.TaskCurrent(a) || guard.Paused(st.UID) || !s.startAccount(ctx, a) {
  			skipChanged(oc)
  			continue
  		}
-@@ -620,7 +628,7 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+@@ -626,7 +634,7 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
  				}
  			}
  		}
@@ -1205,28 +1246,36 @@ index 645efd9..3e097ae 100644
  			skipChanged(oc)
  			continue
  		}
-@@ -642,7 +650,9 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+@@ -647,7 +655,8 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
  			var ue *upstream.Error
  			return !active() && !(errors.As(err, &ue) && ue.Kind == upstream.ErrAccountRestricted)
  		}
--		if err := s.dailyCheckinWithRetry(ctx, a, logfmt.Label(st.UID, st.Nickname), active); err != nil {
-+		if done {
-+			oc.Status = CheckinAlready
-+		} else if err := s.dailyCheckinWithRetry(ctx, a, logfmt.Label(st.UID, st.Nickname), active); err != nil {
+-		if err := s.dailyCheckinWithRetry(ctx, a, label, active); err != nil {
++		err := s.dailyCheckinWithRetry(ctx, a, label, active)
++		if err != nil {
  			if staleReply(err) {
  				skipChanged(oc)
  				continue
-@@ -705,6 +715,9 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+@@ -681,7 +690,7 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
+ 			oc.Status = CheckinOK
+ 		}
+ 		// 签到在余额核验之前独立确认。后续查询失败或被新查询取代，均不能抹掉已签事实。
+-		if oc.Status == CheckinOK || oc.Status == CheckinAlready {
++		if (oc.Status == CheckinOK || oc.Status == CheckinAlready) && !errors.Is(err, upstream.ErrTaskCheckedIn) {
+ 			if ctx.Err() != nil || !s.cfg.Pool.NoteCheckinFor(a, current, scope) {
+ 				skipChanged(oc)
+ 				continue
+@@ -722,6 +731,9 @@ func (s *Scheduler) checkinAll(ctx context.Context) ([]CheckinOutcome, error) {
  		default:
  			oc.Credits = &remain
  		}
 +		if oc.Status == CheckinOK || oc.Status == CheckinAlready {
 +			guard.MarkCheckin(st.UID, false)
 +		}
- 		switch oc.Status {
- 		case CheckinOK:
- 			okN++
-@@ -778,7 +791,7 @@ func (s *Scheduler) RunActivityNow() {
+ 		record(oc)
+ 	}
+ 	logCheckinSummary(out)
+@@ -814,7 +826,7 @@ func (s *Scheduler) RunActivityNow() {
  
  // runActivity 活跃上报遍历，随 ctx 取消立即退出。
  func (s *Scheduler) runActivity(ctx context.Context) {
@@ -1235,7 +1284,7 @@ index 645efd9..3e097ae 100644
  		return
  	}
  	defer s.activityMu.Unlock()
-@@ -880,7 +893,7 @@ func (s *Scheduler) readActivityStreak(a *auth.Auth, active func(error) bool) bo
+@@ -916,7 +928,7 @@ func (s *Scheduler) readActivityStreak(a *auth.Auth, active func(error) bool) bo
  //
  // 日志每号一行可 grep：`activity %s: redeem tier=%s ...` / `activity %s: lottery ...`。
  func (s *Scheduler) runGrowthRewards(a *auth.Auth, active func(error) bool) {
@@ -1244,18 +1293,114 @@ index 645efd9..3e097ae 100644
  		return
  	}
  	// global 门控：连登奖励/抽奖链只服务 CN。国际版 /activity/growth/* 端点虽同构存在
+diff --git a/internal/scheduler/school.go b/internal/scheduler/school.go
+index 5d114a4..a84c36d 100644
+--- a/internal/scheduler/school.go
++++ b/internal/scheduler/school.go
+@@ -161,27 +161,32 @@ func (s *Scheduler) taskAccountFiles() []string {
+ // 当前文件，不再重复增加间隔。无错峰时继续用一个脚本处理整批。
+ func (s *Scheduler) scheduledScript(ctx context.Context, name, root, script string, flags ...string) bool {
+ 	b := activeBatch(ctx)
+-	if b == nil {
++	if b == nil && s.cfg.SharedAuthDir == "" {
+ 		return false
+ 	}
+-	run := func(targets []string) {
+-		if !b.task.activeToday() {
++	run := func(dir string, targets []string) {
++		if b != nil && !b.task.activeToday() {
+ 			return
+ 		}
+ 		args := append([]string{pythonCmd(), script}, targets...)
+-		runScriptContext(ctx, name, root, s.cfg.AuthDir, [][]string{append(args, flags...)})
++		runScriptContext(ctx, name, root, dir, [][]string{append(args, flags...)})
+ 	}
+-	var targets []string
++	// Scripts accept basenames. Never resolve a peer's name in the primary directory.
++	targets := make(map[string][]string)
+ 	first := true
+ 	for _, st := range s.batchAccounts(ctx) {
+ 		a := s.cfg.Pool.AuthByUID(st.UID)
+-		if !s.taskAccessReady(a) || a.NativeRealm() != "cn" || strings.TrimSpace(a.FilePath) == "" || !b.contains(a) {
++		if !s.taskAccessReady(a) || a.NativeRealm() != "cn" || strings.TrimSpace(a.FilePath) == "" || (b != nil && !b.contains(a)) {
+ 			continue
+ 		}
+ 		file := filepath.Base(a.FilePath)
+-		if b.task.MaxDelay == 0 {
++		dir := s.cfg.AuthDir
++		if s.cfg.SharedAuthDir != "" && filepath.Dir(a.FilePath) == s.cfg.SharedAuthDir {
++			dir = s.cfg.SharedAuthDir
++		}
++		if b == nil || b.task.MaxDelay == 0 {
+ 			if s.taskFileCurrent(a) {
+-				targets = append(targets, file)
++				targets[dir] = append(targets[dir], file)
+ 			}
+ 			continue
+ 		}
+@@ -189,18 +194,21 @@ func (s *Scheduler) scheduledScript(ctx context.Context, name, root, script stri
+ 			return true
+ 		}
+ 		if s.taskAccessReady(a) && s.startAccount(ctx, a) {
+-			run([]string{file})
++			run(dir, []string{file})
+ 		}
+ 	}
+-	if len(targets) > 0 && ctx.Err() == nil {
++	if b != nil && len(targets) > 0 && ctx.Err() == nil {
+ 		b.progress.mu.Lock()
+ 		b.task.Pending = nil
+ 		ok := b.progress.persist()
+ 		b.progress.mu.Unlock()
+-		if ok {
+-			run(targets)
++		if !ok {
++			return true
+ 		}
+ 	}
++	for dir, files := range targets {
++		run(dir, files)
++	}
+ 	return true
+ }
+ 
+diff --git a/internal/scheduler/school_test.go b/internal/scheduler/school_test.go
+index 46ef892..3efb9c3 100644
+--- a/internal/scheduler/school_test.go
++++ b/internal/scheduler/school_test.go
+@@ -14,6 +14,7 @@ import (
+ 
+ // fakeScriptExec 记录命令构建参数并按需模拟执行失败，替代真实 exec 拉起 python3 子进程。
+ type fakeScriptExec struct {
++	authDir  string
+ 	lastName string
+ 	lastArgs []string
+ 	lastDir  string
+@@ -21,8 +22,9 @@ type fakeScriptExec struct {
+ 	err      error
+ }
+ 
+-func (f *fakeScriptExec) SetDir(dir string) { f.lastDir = dir }
+-func (f *fakeScriptExec) Run() error        { f.runN++; return f.err }
++func (f *fakeScriptExec) SetAuthDir(dir string) { f.authDir = dir }
++func (f *fakeScriptExec) SetDir(dir string)     { f.lastDir = dir }
++func (f *fakeScriptExec) Run() error            { f.runN++; return f.err }
+ 
+ // installFakeExec 替换 newScriptCmd，测试结束还原。
+ func installFakeExec(t *testing.T) *fakeScriptExec {
 diff --git a/internal/scheduler/taskguard_test.go b/internal/scheduler/taskguard_test.go
 new file mode 100644
-index 0000000..7f02d9d
+index 0000000..9e5b812
 --- /dev/null
 +++ b/internal/scheduler/taskguard_test.go
-@@ -0,0 +1,133 @@
+@@ -0,0 +1,182 @@
 +package scheduler
 +
 +import (
 +	"context"
 +	"net/http"
 +	"net/http/httptest"
++	"os"
 +	"path/filepath"
 +	"strings"
 +	"sync/atomic"
@@ -1314,7 +1459,10 @@ index 0000000..7f02d9d
 +		reads.Add(1)
 +		w.WriteHeader(429)
 +	})
-+	s.CheckinAll()
++	out, _ := s.CheckinAll()
++	if len(out) != 1 || out[0].CheckinStatus != CheckinOK || !out[0].ResourceFailed {
++		t.Fatal("balance failure lost checkin outcome")
++	}
 +	s.CheckinAll()
 +	done, pending := s.cfg.Upstream.Tasks.CheckedIn("u1")
 +	if !done || !pending || checks.Load() != 1 || reads.Load() != 1 {
@@ -1347,6 +1495,51 @@ index 0000000..7f02d9d
 +		if checks.Load() != 1 || reads.Load() != 2 {
 +			t.Fatal("required balance read skipped")
 +		}
++	}
++}
++
++func TestTaskReceiptScope(t *testing.T) {
++	s := taskFixture(t, func(w http.ResponseWriter, r *http.Request) {
++		if strings.HasSuffix(r.URL.Path, "/daily-checkin") {
++			t.Error("duplicated check-in")
++		}
++		w.Write([]byte(`{"code":0,"data":{"Response":{"Data":{"Accounts":[{"CycleCapacitySize":1000,"CycleCapacityRemain":500}]}}}}`))
++	})
++	s.cfg.Upstream.Tasks.MarkCheckin("u1", true)
++	out, _ := s.CheckinAll()
++	st, _ := s.cfg.Pool.Status("u1")
++	if len(out) != 1 || out[0].CheckinStatus != CheckinAlready || out[0].Credits == nil || st.CheckinAt != 0 {
++		t.Fatal("UID-only check-in must permit balance verification without certifying another session")
++	}
++}
++
++func TestSharedTaskFile(t *testing.T) {
++	s, _, _ := progressScheduler(t)
++	s.cfg.AuthDir = t.TempDir()
++	extra := t.TempDir()
++	a := progressAccount("peer")
++	a.FilePath = filepath.Join(extra, a.FilePath)
++	if err := a.SaveAtomic(); err != nil {
++		t.Fatal(err)
++	}
++	if s.taskFileCurrent(a) {
++		t.Fatal("accepted an unrelated directory")
++	}
++	s.cfg.SharedAuthDir = extra
++	if !s.taskFileCurrent(a) {
++		t.Fatal("shared account missing from scheduled tasks")
++	}
++	s.cfg.Pool.Add(a)
++	fake := installFakeExec(t)
++	s.RunSchoolNow()
++	if fake.runN != 1 || fake.authDir != extra || fake.lastArgs[1] != filepath.Base(a.FilePath) {
++		t.Fatal("script used the wrong shared directory")
++	}
++	if err := os.Rename(a.FilePath, a.FilePath+".disabled"); err != nil {
++		t.Fatal(err)
++	}
++	if s.taskFileCurrent(a) {
++		t.Fatal("dispatched a disabled shared account")
 +	}
 +}
 +
@@ -1384,7 +1577,7 @@ index 0000000..7f02d9d
 +	}
 +}
 diff --git a/internal/scheduler/travel.go b/internal/scheduler/travel.go
-index fd24f6d..277272f 100644
+index 85b3b1f..2a5ac47 100644
 --- a/internal/scheduler/travel.go
 +++ b/internal/scheduler/travel.go
 @@ -72,6 +72,9 @@ func (s *Scheduler) RunTravelNow() {
@@ -1907,7 +2100,7 @@ index 0000000..375742c
 +	}
 +}
 diff --git a/internal/server/handler.go b/internal/server/handler.go
-index 30eb590..d302314 100644
+index dd703cc..9e88871 100644
 --- a/internal/server/handler.go
 +++ b/internal/server/handler.go
 @@ -26,7 +26,8 @@ import (
@@ -1969,7 +2162,7 @@ index 30eb590..d302314 100644
  		// 选号：粘性号优先（PickByUIDForModel 已校验该模型可用性 + 在途未满），否则普通轮换。
  		var acct *auth.Auth
  		single = single || h.cfg.Pool.FixedAccountsEnabled()
-@@ -1039,6 +1048,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -1043,6 +1052,10 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  		}
  		// 传 r.Context()：客户端断连/请求取消立即中断在途上游调用并释放租约，
  		// 不再让"幽灵请求"占满账号在途名额直到 IdleTimeout。
@@ -1980,7 +2173,7 @@ index 30eb590..d302314 100644
  		if !h.cfg.Pool.CanDispatch(acct, bareModel) {
  			fail(acct.UID)
  			break
-@@ -1094,6 +1107,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
+@@ -1102,6 +1115,9 @@ func (h *Handler) chatCompletions(w http.ResponseWriter, r *http.Request) {
  				h.noteAuthFailure(acct, uerr, false, origin)
  				fail(acct.UID)
  				st.status = http.StatusServiceUnavailable
@@ -1991,10 +2184,10 @@ index 30eb590..d302314 100644
  				return
  			}
 diff --git a/internal/upstream/checkin_status.go b/internal/upstream/checkin_status.go
-index a2bfe54..553f239 100644
+index 7e93cd3..01390a6 100644
 --- a/internal/upstream/checkin_status.go
 +++ b/internal/upstream/checkin_status.go
-@@ -84,11 +84,16 @@ func (c *Client) checkinKey(a *auth.Auth) [32]byte {
+@@ -96,11 +96,16 @@ func (c *Client) checkinKey(a *auth.Auth) checkinIdentity {
  }
  
  // DailyCheckinIfCurrent 复核令牌及调度权限。只缓存已签或不可提交的结论，不复用提交许可。
@@ -2010,9 +2203,9 @@ index a2bfe54..553f239 100644
 +	}
 +	defer func() { finish(result == nil || IsAlreadyCheckin(result)) }()
  	key := c.checkinKey(a)
- 	lock := &c.checkins.locks[key[0]%64]
+ 	lock := &c.checkins.locks[key.scope[0]%64]
  	lock.Lock()
-@@ -173,7 +178,7 @@ func (c *Client) checkinRequest(a *auth.Auth, path string, current func() bool)
+@@ -189,7 +194,7 @@ func (c *Client) checkinRequest(a *auth.Auth, path string, current func() bool)
  	}
  	c.CheckinHeaders(req, a)
  	req.Header.Set("Cache-Control", "no-store, no-cache")
@@ -2021,7 +2214,7 @@ index a2bfe54..553f239 100644
  		return nil, ErrCheckinStatus
  	}
  	httpClient := *client
-@@ -183,6 +188,10 @@ func (c *Client) checkinRequest(a *auth.Auth, path string, current func() bool)
+@@ -199,6 +204,10 @@ func (c *Client) checkinRequest(a *auth.Auth, path string, current func() bool)
  		return nil, errors.New("签到服务暂时不可用")
  	}
  	defer resp.Body.Close()
@@ -2033,7 +2226,7 @@ index a2bfe54..553f239 100644
  		return nil, errCheckinReply
  	}
 diff --git a/internal/upstream/client.go b/internal/upstream/client.go
-index f777852..7574c4b 100644
+index e50fb26..19b9e75 100644
 --- a/internal/upstream/client.go
 +++ b/internal/upstream/client.go
 @@ -175,10 +175,11 @@ func (r errorRule) hit(body, lower string) bool {
@@ -2052,7 +2245,7 @@ index f777852..7574c4b 100644
  	// RetryAfter 上游明示的等待时长（Retry-After 秒 / retry-after-ms /
  	// x-ratelimit-reset 头解析，见 ParseRetryAfter）。零值 = 上游未明示，
  	// 冷却时长回落调用方计算值。挂载点选在 Error 信封（任务书 P1-2「贴合的
-@@ -794,6 +795,7 @@ type apiEnvelope struct {
+@@ -816,6 +817,7 @@ type apiEnvelope struct {
  
  // Client 上游 HTTP 客户端。Base 字段可覆盖便于测试。
  type Client struct {
@@ -2060,7 +2253,7 @@ index f777852..7574c4b 100644
  	checkins           checkinCache
  	RefreshPaused      func(uid string) bool
  	OnRefreshRateLimit func(account *auth.Auth, retryAfter time.Duration)
-@@ -1152,6 +1154,14 @@ func (c *Client) credentialResponse(a *auth.Auth, req *http.Request) (*http.Resp
+@@ -1174,6 +1176,14 @@ func (c *Client) credentialResponse(a *auth.Auth, req *http.Request) (*http.Resp
  
  // doJSON 发请求并解信封。半截正文不参与分类，保留明确的 HTTP 拒绝。
  func (c *Client) doJSON(a *auth.Auth, req *http.Request) (json.RawMessage, error) {
@@ -2075,7 +2268,7 @@ index f777852..7574c4b 100644
  	resp, err := c.credentialResponse(a, req)
  	if err != nil {
  		return nil, err
-@@ -1161,6 +1171,11 @@ func (c *Client) doJSON(a *auth.Auth, req *http.Request) (json.RawMessage, error
+@@ -1183,6 +1193,11 @@ func (c *Client) doJSON(a *auth.Auth, req *http.Request) (json.RawMessage, error
  		return nil, ue
  	}
  	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -2087,7 +2280,7 @@ index f777852..7574c4b 100644
  	if err != nil {
  		if ue := incompleteRejection(resp); ue != nil {
  			return nil, ue
-@@ -1591,6 +1606,9 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
+@@ -1622,6 +1637,9 @@ func (c *Client) chatStreamContext(ctx context.Context, a *auth.Auth, body []byt
  				return nil, 0, nil, fmt.Errorf("read body: %w", rerr)
  			}
  			ue := HTTPError(resp.StatusCode, resp.Header, string(raw))
@@ -2097,7 +2290,7 @@ index f777852..7574c4b 100644
  			if ue == nil {
  				body := struct {
  					io.Reader
-@@ -2195,6 +2213,11 @@ func (c *Client) getUserResourceBody(a *auth.Auth, soon time.Duration) (*userRes
+@@ -2226,6 +2244,11 @@ func (c *Client) getUserResourceBody(a *auth.Auth, soon time.Duration) (*userRes
  	if a == nil || strings.TrimSpace(a.EnterpriseID) != a.EnterpriseID {
  		return nil, errResourceUnknown
  	}
@@ -2404,7 +2597,7 @@ index 0000000..6b32acf
 +	}
 +}
 diff --git a/internal/upstream/resource_summary.go b/internal/upstream/resource_summary.go
-index fac1039..fb5102e 100644
+index 0ea8dce..1b6046c 100644
 --- a/internal/upstream/resource_summary.go
 +++ b/internal/upstream/resource_summary.go
 @@ -285,7 +285,7 @@ func (c *Client) resourcePage(a *auth.Auth, path string, body map[string]any) (r
@@ -2428,10 +2621,10 @@ index fac1039..fb5102e 100644
  	if err != nil || len(raw) > 1<<20 || len(age) > 1 || len(age) == 1 && age[0] != "0" {
 diff --git a/internal/upstream/taskguard.go b/internal/upstream/taskguard.go
 new file mode 100644
-index 0000000..3b0fee8
+index 0000000..2d8afa7
 --- /dev/null
 +++ b/internal/upstream/taskguard.go
-@@ -0,0 +1,228 @@
+@@ -0,0 +1,232 @@
 +package upstream
 +
 +import (
@@ -2594,13 +2787,17 @@ index 0000000..3b0fee8
 +	}
 +	permit := c.Tasks.Acquire(uid, checkin)
 +	if permit.Done {
-+		return nil, errCheckedIn
++		return nil, ErrTaskCheckedIn
 +	}
 +	if permit.Token == 0 {
 +		return nil, errTaskPaused
 +	}
 +	return func(ok bool) { c.Tasks.Finish(uid, permit.Token, ok, 0) }, nil
 +}
++
++// The UID guard blocks duplicate submissions across processes. Its record is
++// not proof of a check-in for the current login or billing scope.
++var ErrTaskCheckedIn = fmt.Errorf("task guard: %w", errCheckedIn)
 +
 +var errTaskPaused = errors.New("background task paused")
 +
