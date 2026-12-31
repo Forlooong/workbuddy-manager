@@ -1,7 +1,7 @@
 """实时积分的短期缓存 + 积分变动留痕。
 
-为什么要缓存：积分需要直接调腾讯接口（上游 /status 的 credits 只在它自己的
-定时任务里刷新，滞后可达数小时）。但每次打开页面都全量查询会给腾讯带来
+为什么要缓存：积分需要直接调腾讯接口。网关 /status 的 credits 只是调度估计，
+会随请求扣减，不能当作实时账单。每次打开页面都全量查询会给腾讯带来
 不必要的请求，账号多时更明显，也可能触发限流。
 
 因此加一层 TTL 缓存：TTL 内的重复查询直接命中缓存，超过 TTL 才真正请求。
@@ -34,7 +34,7 @@ from typing import NamedTuple
 
 from .. import config, db, upstreamsvc
 from ..custom import billing_observation, shared_pool, task_gate
-from . import accountcache, realm, tencent, upstreamerrors
+from . import accountcache, poolbalance, realm, tencent, upstreamerrors
 
 # 同一 UID 可在不同分组使用个人和企业账单。凭证变化仅清除本目录的余额。
 # 到期列表跟着积分一起缓存：两者出自同一次账单请求，分开放会出现「余额是刚查的、
@@ -51,6 +51,7 @@ class _CacheEntry(NamedTuple):
     version: realm.Realm
     breakdown: dict[str, float] | None = None
     revision: str = ''
+    started: float = 0
 
     def display(self) -> dict:
         if not self.ok or self.credits is None:
@@ -217,6 +218,27 @@ def cached_display(account: dict, directory: Path) -> dict:
     return {}
 
 
+def _covers_checkin(item: _CacheEntry, done: int) -> bool:
+    now = time.time()
+    return bool(item.ok and item.credits is not None and item.started >= done
+                and 0 <= now - item.at <= TTL_SECONDS
+                and all(isinstance(row, dict) and type(row.get('at')) is int and row['at'] > now
+                        for row in item.expiries))
+
+
+def recent_for_checkin(account: dict, directory: Path, done: int) -> bool:
+    """批量签到可跳过同一登录在签到之后已查过的余额。无需暴露会话摘要。"""
+    uid, filename = str(account.get('uid') or ''), account.get('file')
+    if not uid or not filename:
+        return False
+    scope = _billing_scope(account, directory)
+    item = _cached_item(uid, scope)
+    if not item or not _covers_checkin(item, done):
+        return False
+    state = _file_state(filename, directory)
+    return bool(state and item.credential == state[1].encode() and item is _cached_item(uid, scope))
+
+
 def cached_expiring_credits(account: dict) -> tuple[int | float, list[dict]] | None:
     """给本地分组排序。只核对已经解析的账号和内存账单，不触发查账或续期。"""
     uid, filename = str(account.get('uid') or ''), account.get('file')
@@ -234,6 +256,9 @@ def cached_expiring_credits(account: dict) -> tuple[int | float, list[dict]] | N
             return None
         hit = cached_credits(uid, scope=scope, credential=credential)
         if not hit or not hit[0] or not hit[3]:
+            return None
+        # 来源拆分无法对应到具体批次，不能把模型专属余额计入通用临期排名。
+        if (_cache[uid][scope].breakdown or {}).get('model_exclusive'):
             return None
         value = hit[1]
         if type(value) not in (int, float) or value <= 0 or (isinstance(value, float) and not math.isfinite(value)):
@@ -1052,13 +1077,15 @@ async def _query_credits(
                     return rejected('unavailable', '查询失败 account_restricted（上次查账受限，请先人工核实）')
                 return rejected('unavailable', f'账单服务暂不可用，请在 {remaining} 秒后再查积分')
         if not force and not strict and not _locally_expired(auth):
-            hit = cached_credits(uid, scope=scope, credential=credential)
-            if hit is not None and all(x.get('at', 0) > time.time() for x in hit[3]):
-                ok, credits, message, expiries = hit
+            after = auth.get('_credit_after')
+            item = _cached_item(uid, scope)
+            if item and item.credential == credential and _covers_checkin(item, after or 0):
+                ok, credits, message, expiries = item.ok, item.credits, item.message, item.expiries
                 if not skip:
-                    publish(_cache[uid][scope])
+                    publish(item)
                 return ok, credits, f'{message}（缓存）', True, cache_age(uid, scope=scope), expiries
-            if automatic and not skip and (recent := _recent_balance(uid, scope, credential)):
+            # A stored balance has no query start time to prove it covers a check-in.
+            if after is None and automatic and not skip and (recent := _recent_balance(uid, scope, credential)):
                 return recent
         if skip:
             return rejected('unavailable', '账号当前不可用，已跳过自动积分查询')
@@ -1080,9 +1107,14 @@ async def _query_credits(
         timing: dict[str, int] = {}
         projection: dict[str, list[dict]] = {}
         breakdown: dict[str, float] = {}
+        started = time.time()
+        # 只同步默认目录真实查账的原始精度结果。严格核验不参与，缓存命中不会续期。
+        sync = session and not strict and owner == session_scope() and not _locally_expired(auth)
+        observation = poolbalance.Observation(time.time_ns()) if sync else None
         with billing_observation.capture() as event:
             ok, credits, message, expiries = await tencent.fetch_credits(
-                dict(auth, _credit_timing=timing, _credit_projection=projection, _credit_breakdown=breakdown))
+                dict(auth, _credit_timing=timing, _credit_projection=projection, _credit_breakdown=breakdown,
+                     _pool_balance=observation))
         deadline = time.time() + timing.get('retry_after', 0)
         if setting and timing:
             await asyncio.to_thread(_save_wait, setting, deadline)
@@ -1117,7 +1149,7 @@ async def _query_credits(
                 # 并明确标为缓存，额度排队等要求实时值的操作不能拿它停用账号。
                 latest = checks.published
                 if (not strict and latest is not None and latest is _cache.get(uid, {}).get(scope)
-                        and latest.credential == credential and 0 <= time.time() - latest.at <= TTL_SECONDS):
+                        and latest.credential == credential and _covers_checkin(latest, auth.get("_credit_after") or 0)):
                     publish(latest)
                     return (latest.ok, latest.credits, f'{latest.message}（缓存）', True,
                             cache_age(uid, scope=scope), latest.expiries)
@@ -1167,7 +1199,8 @@ async def _query_credits(
                         _cache.pop(uid, None)
                     return ok, credits, message, False, None, expiries
                 checks.published = _CacheEntry(now, ok, credits, message, expiries, owner, credential, version,
-                                               breakdown or None, auth.get('_credit_revision', '') if session else '')
+                                               breakdown or None, auth.get('_credit_revision', '') if session else '',
+                                               started)
                 publish(checks.published)
                 entries[scope] = checks.published
                 _cache[uid] = entries
@@ -1180,6 +1213,24 @@ async def _query_credits(
                                        previous_expiries=projection.get('previous'))
                     except Exception:  # noqa: BLE001
                         pass
+        if ok and observation and observation.credits_e8 is not None:
+            filename = auth['_credit_file']
+
+            def still_current(account: dict) -> bool:
+                if (_billing_realm(account) != version or _billing_scope(account) != scope
+                        or session_scope() != owner or session_scope(directory) != owner
+                        or session_fingerprint(filename, account) != session):
+                    return False
+                with db._lock:
+                    return (_pending_checks.get(key) is checks and ticket == checks.started
+                            and checks.published is _cache.get(uid, {}).get(scope))
+
+            await asyncio.to_thread(poolbalance.publish, observation, Path(directory), filename, still_current)
+            # 文件操作期间仍可能换证或新开查询。与网络请求返回时一样，不回显旧登录的金额。
+            if (_pending_checks.get(key) is not checks or ticket != checks.started
+                    or _credit_session(auth) != session or _billing_scope(auth) != scope
+                    or _billing_realm(auth) != version or session_scope(directory) != owner):
+                return rejected('stale', changed)
         return ok, credits, message, False, None, expiries
     finally:
         with db._lock:
