@@ -79,6 +79,14 @@ def verification_base():
     return stable, revision
 
 
+def restore_fork_workflows():
+    # restore refuses an unmerged path absent from HEAD (deleted here, edited
+    # upstream). Collapse only tracked workflow entries before restoring both
+    # the index and working tree, including removal of new upstream files.
+    git('add', '--update', '--', '.github/workflows')
+    git('restore', '--source=HEAD', '--staged', '--worktree', '--', '.github/workflows')
+
+
 def plan():
     base = git('rev-parse', 'HEAD')
     verify = os.getenv('VERIFY_ONLY') == 'true'
@@ -128,10 +136,10 @@ def plan():
                                '--no-commit', upstream])
         conflicts = set(git('diff', '--name-only', '--diff-filter=U').splitlines())
         require(not proc.returncode or (proc.returncode == 1 and conflicts), 'Merge failed')
-        # The fork retains its own automation. No incoming workflow can be activated by a release.
-        git('restore', '--source=HEAD', '--staged', '--worktree', '--', '.github/workflows')
+        restore_fork_workflows()
         conflicts = set(git('diff', '--name-only', '--diff-filter=U').splitlines())
-        require(not git('diff', '--cached', '--name-only', '--', 'fork-ci'), 'Reserved CI path changed')
+        require(not git('diff', '--cached', '--name-only', '--', '.github/workflows', 'fork-ci'),
+                'Protected path changed')
         if conflicts:
             resolve = 'codex/resolve-' + key
             require(all(re.fullmatch(r'(server|web)/[A-Za-z0-9_./()@+-]+\.(py|tsx?|js|json|mjs|css)', p)

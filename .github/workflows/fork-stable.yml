@@ -76,6 +76,7 @@ jobs:
           node-version: '24'
       - name: Check source and install dependencies
         run: |
+          python -I -m unittest discover -s fork-ci -p test_plan.py
           python dev/scan_privacy.py
           python -m pip install -q -r server/requirements.txt
           npm ci --prefix web --ignore-scripts --no-audit --no-fund
